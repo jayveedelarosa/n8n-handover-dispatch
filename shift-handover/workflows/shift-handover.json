@@ -1,0 +1,1878 @@
+{
+  "name": "Track D: Shift Handover (let’s git it)",
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -64,
+        128
+      ],
+      "id": "e17f8e96-fb8a-40d0-9d98-44ce3187b4db",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "url": "https://example.com/your-handover-notes",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        368,
+        128
+      ],
+      "id": "dceb6c71-4663-4d28-b731-1f385fea01c7",
+      "name": "Healthcare Shift Handover & Checklist Dispatch",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "6e3267e3-6e49-4fb2-915d-71d0df9e3495",
+              "name": "reminder_minutes_before",
+              "value": 15,
+              "type": "number"
+            },
+            {
+              "id": "4039accd-adf1-45d4-af0e-aa375c181d64",
+              "name": "window_minutes_after",
+              "value": 30,
+              "type": "number"
+            },
+            {
+              "id": "67fd2f92-ee79-432d-a215-3c42abb86072",
+              "name": "shift_hours",
+              "value": 12,
+              "type": "number"
+            },
+            {
+              "id": "d6d89ade-1e2c-4677-ba54-853e27e66105",
+              "name": "care_check_min_hours",
+              "value": 2,
+              "type": "number"
+            },
+            {
+              "id": "df3b5ad1-3384-4ae1-8b38-70ec5481a954",
+              "name": "default_email",
+              "value": "your-inbox@example.com",
+              "type": "string"
+            },
+            {
+              "id": "42a34480-b24e-4d7c-aef8-df1f3e04fc35",
+              "name": "head_nurse_email",
+              "value": "head-nurse@example.com",
+              "type": "string"
+            },
+            {
+              "id": "47c85275-b1d1-4a1b-81ff-70ce7298a266",
+              "name": "test_mode",
+              "value": false,
+              "type": "boolean"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        160,
+        128
+      ],
+      "id": "2df1df3e-ddeb-42b7-b4a8-fc8eb0cf55e7",
+      "name": "Settings"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "submissions",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1.1,
+      "position": [
+        624,
+        128
+      ],
+      "id": "d995c8ec-b0e2-4b6c-9947-1f8870cabb01",
+      "name": "Split Into Patients"
+    },
+    {
+      "parameters": {
+        "jsCode": "/* READ VITALS\n  Turns each handover into clean, labeled pieces:\n  vital signs as separate numbers, a cleaned patient ID,\n  and the handover time in Manila time.\n*/\n\n// Finds the first number after a label, for example \"HR: 82\" gives 82\nfunction findNumber(text, pattern) {\n  const match = text.match(pattern);\n  return match ? Number(match[1]) : null;\n}\n\n// \"pt70010\" or \"PT 70010\" becomes \"PT-70010\"\nfunction cleanPatientId(raw) {\n  const s = String(raw || '').trim().toUpperCase().replace(/\\s+/g, '');\n  const match = s.match(/^PT-?(\\d+)$/);\n  return match ? 'PT-' + match[1] : s;\n}\n\n// \"2026-10-26T06:45:00Z\" (world time) becomes \"2026-10-26 2:45 PM\" (Manila time)\nfunction toManilaTime(iso) {\n  const d = new Date(iso);\n  if (isNaN(d.getTime())) return '';\n  const p = new Intl.DateTimeFormat('en-US', {\n    timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit',\n    hour: 'numeric', minute: '2-digit', hour12: true,\n  }).formatToParts(d).reduce((acc, part) => { acc[part.type] = part.value; return acc; }, {});\n  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute} ${p.dayPeriod}`;\n}\n\nconst results = [];\n\nfor (const item of $input.all()) {\n  const h = item.json || {};\n  const nurse = h.nurse || {};\n  const patient = h.patient || {};\n  const vitalsText = String(patient.vitals || '');\n  const flags = [];\n\n  // Blood pressure, like \"BP: 135/85\" or \"BP 165/100\"\n  const bpMatch = vitalsText.match(/\\bBP\\s*:?\\s*(\\d{2,3})\\s*\\/\\s*(\\d{2,3})/i);\n  const systolic = bpMatch ? Number(bpMatch[1]) : null;\n  const diastolic = bpMatch ? Number(bpMatch[2]) : null;\n\n  // Heart rate, oxygen level, temperature\n  const heartRate = findNumber(vitalsText, /\\b(?:HR|Heart\\s*rate|Pulse)\\s*:?\\s*(\\d{2,3})/i);\n  const spo2 = findNumber(vitalsText, /\\b(?:SpO2|O2\\s*sat)\\s*:?\\s*(\\d{2,3})/i);\n  const tempC = findNumber(vitalsText, /\\b(?:Temp|Temperature)\\s*:?\\s*(\\d{2}(?:\\.\\d+)?)/i);\n\n  // Extra oxygen, like \"on 3L Nasal Cannula\"\n  const onOxygen = /\\bon\\s+\\d+(?:\\.\\d+)?\\s*L\\b|nasal\\s*cannula|face\\s*mask|\\bon\\s+O2\\b/i.test(vitalsText);\n\n  // Pacemaker note, like \"HR: 90 (Paced)\"\n  const paced = /paced/i.test(vitalsText);\n\n  // Warnings\n  const missing = [];\n  if (systolic === null) missing.push('BP');\n  if (heartRate === null) missing.push('HR');\n  if (spo2 === null) missing.push('SpO2');\n  if (tempC === null) missing.push('Temp');\n  if (missing.length === 4) flags.push('Vitals missing');\n  else if (missing.length > 0) flags.push('Vitals incomplete: no ' + missing.join(', '));\n\n  const patientId = cleanPatientId(patient.patient_id);\n  if (!patientId) flags.push('Needs checking: no patient ID');\n\n  const incomingNurse = String(nurse.incoming_nurse || '').trim();\n  if (!incomingNurse) flags.push('No incoming nurse named');\n\n  results.push({\n    json: {\n      handover_id: String(h.handover_id || '').trim(),\n      received_at: toManilaTime(h.timestamp),\n      timestamp_utc: h.timestamp || '',\n      ward: String(nurse.ward || '').trim(),\n      room: String(patient.room_number || '').trim(),\n      patient_id: patientId,\n      outgoing_nurse: String(nurse.outgoing_nurse || '').trim(),\n      incoming_nurse: incomingNurse,\n      vitals_text: vitalsText,\n      bp: systolic !== null ? `${systolic}/${diastolic}` : '',\n      systolic,\n      diastolic,\n      heart_rate: heartRate,\n      spo2,\n      on_oxygen: onOxygen ? 'Yes' : 'No',\n      temp_c: tempC,\n      paced: paced ? 'Yes' : 'No',\n      nurse_urgency: String(patient.urgency_level || '').trim(),\n      medication_schedule: Array.isArray(patient.medication_schedule) ? patient.medication_schedule : [],\n      doctor_orders: String(patient.doctor_orders || '').trim(),\n      shift_notes: String(patient.shift_notes || '').trim(),\n      is_test: String(h.handover_id || '').includes('TEST'),\n      flags,\n      // full_name is left out on purpose (privacy)\n    },\n  });\n}\n\nreturn results;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1088,
+        128
+      ],
+      "id": "a4ba3d96-e8c8-4fca-8646-9845d6fdb473",
+      "name": "Read Vitals"
+    },
+    {
+      "parameters": {
+        "jsCode": "// READ MEDICINE TIMES AND ORDERS\n// For each patient, this turns medicine times and doctor's orders into a task list.\n// Rule: NEVER guess a time. If a time can't be read clearly, it is marked \"Needs checking\".\n\n// ---------- Settings (from the Settings block, with safe defaults) ----------\nlet S = {};\ntry { S = $('Settings').first().json; } catch (e) { S = {}; }\nconst BEFORE = Number(S.reminder_minutes_before ?? 15);     // medication window starts this early\nconst AFTER = Number(S.window_minutes_after ?? 30);         // medication window ends this late\nconst SHIFT_HOURS = Number(S.shift_hours ?? 12);            // care checks are planned for this many hours\nconst CARE_MIN_HOURS = Number(S.care_check_min_hours ?? 2); // checks more often than this stay off the calendar\nconst NOW = new Date();\n\n// ---------- Manila time helpers (Philippines is always UTC+8) ----------\nconst H8 = 8 * 60 * 60 * 1000;\nconst MIN = 60 * 1000;\nfunction manilaParts(d) {\n  const m = new Date(d.getTime() + H8);\n  return { y: m.getUTCFullYear(), mo: m.getUTCMonth(), d: m.getUTCDate(), h: m.getUTCHours(), mi: m.getUTCMinutes(), wd: m.getUTCDay() };\n}\nfunction makeManila(y, mo, d, h, mi) { return new Date(Date.UTC(y, mo, d, h, mi) - H8); }\nfunction pad(n) { return String(n).padStart(2, '0'); }\nfunction clockText(d) {\n  const p = manilaParts(d);\n  const h12 = ((p.h + 11) % 12) + 1;\n  return `${h12}:${pad(p.mi)} ${p.h < 12 ? 'AM' : 'PM'}`;\n}\nfunction dateTimeText(d) {\n  const p = manilaParts(d);\n  return `${p.y}-${pad(p.mo + 1)}-${pad(p.d)} ${clockText(d)}`;\n}\nfunction isoManila(d) {\n  const p = manilaParts(d);\n  return `${p.y}-${pad(p.mo + 1)}-${pad(p.d)}T${pad(p.h)}:${pad(p.mi)}:00+08:00`;\n}\nfunction hourMinText(h, mi) { return clockText(makeManila(2026, 0, 1, h, mi)); }\n// Next time this clock time happens after now (today or tomorrow)\nfunction nextOccurrence(h, mi) {\n  const p = manilaParts(NOW);\n  let t = makeManila(p.y, p.mo, p.d, h, mi);\n  if (t <= NOW) t = new Date(t.getTime() + 24 * 60 * MIN);\n  return t;\n}\n\n// ---------- Reading clock times out of text ----------\n// Finds \"08:00 AM\", \"8pm\", \"8:00pm\", \"2000H\", \"22:00\" in order of appearance\nfunction findClockTimes(text) {\n  const s = String(text || '');\n  const found = [];\n  const patterns = [\n    { re: /\\b(1[0-2]|0?[1-9])(?::([0-5]\\d))?\\s*([AaPp])\\.?\\s*[Mm]\\.?(?![a-z])/g, kind: '12h' },\n    { re: /\\b([01]\\d|2[0-3])([0-5]\\d)\\s*H(?:RS)?\\b/gi, kind: 'military' },\n    { re: /\\b([01]?\\d|2[0-3]):([0-5]\\d)\\b(?!\\s*[AaPp]\\.?\\s*[Mm])/g, kind: '24h' },\n  ];\n  for (const { re, kind } of patterns) {\n    let m;\n    while ((m = re.exec(s)) !== null) {\n      let h = Number(m[1]);\n      const mi = Number(m[2] || 0);\n      if (kind === '12h') {\n        const pm = m[3].toUpperCase() === 'P';\n        if (h === 12) h = pm ? 12 : 0; else if (pm) h += 12;\n      }\n      const overlaps = found.some(f => m.index < f.end && f.index < m.index + m[0].length);\n      if (!overlaps) found.push({ h, mi, index: m.index, end: m.index + m[0].length, raw: m[0] });\n    }\n  }\n  return found.sort((a, b) => a.index - b.index);\n}\n\n// \"every 4 hrs\", \"q6h\", \"every 30 minutes\", \"hourly\" -> interval in hours\nfunction findRepeat(text) {\n  const s = String(text || '');\n  let m = s.match(/\\bevery\\s+(\\d+(?:\\.\\d+)?)\\s*(hours?|hrs?|h)\\b/i) || s.match(/\\bq\\s*(\\d+)\\s*h\\b/i);\n  if (m) return Number(m[1]);\n  m = s.match(/\\bevery\\s+(\\d+)\\s*(minutes?|mins?)\\b/i) || s.match(/\\b(\\d+)[-\\s]?minute\\s+(?:checks?|intervals?)\\b/i);\n  if (m) return Number(m[1]) / 60;\n  if (/\\bhourly\\b|\\bevery\\s+hour\\b/i.test(s)) return 1;\n  return null;\n}\n\n// ---------- Doctor's limits, like \"notify if systolic BP exceeds 150\" ----------\nconst VITAL_RE = /\\b(systolic\\s*BP|systolic|diastolic|blood\\s*pressure|BP|MAP|mean\\s*arterial\\s*pressure|glucose|blood\\s*sugar|temperature|temp|fever|SpO2|O2\\s*sat|oxygen\\s*saturation|heart\\s*rate|HR|pulse)\\b/gi;\nconst COND_RE = /(exceeds|is\\s+above|above|over|greater\\s+than|more\\s+than|higher\\s+than|>|drops\\s+below|falls\\s+below|goes\\s+below|below|under|less\\s+than|lower\\s+than|<|bumaba\\s+sa)\\s*(\\d+(?:\\.\\d+)?)(?:\\s*\\/\\s*\\d+)?/gi;\n\nfunction vitalKey(name) {\n  const n = name.toLowerCase().replace(/\\s+/g, ' ');\n  if (n.startsWith('systolic') || n === 'bp' || n === 'blood pressure') return 'systolic';\n  if (n === 'diastolic') return 'diastolic';\n  if (n === 'map' || n.startsWith('mean arterial')) return 'map';\n  if (n === 'glucose' || n === 'blood sugar') return 'glucose';\n  if (n.startsWith('temp') || n === 'fever') return 'temp';\n  if (n === 'spo2' || n === 'o2 sat' || n.startsWith('oxygen')) return 'spo2';\n  return 'hr';\n}\nconst VITAL_LABEL = { systolic: 'systolic BP', diastolic: 'diastolic BP', map: 'MAP', glucose: 'glucose', temp: 'temp', spo2: 'SpO2', hr: 'heart rate' };\n\nfunction readLimits(sentence, v) {\n  if (!/\\b(if|kung|when)\\b/i.test(sentence)) return null;\n  const names = [...sentence.matchAll(VITAL_RE)];\n  const conds = [];\n  names.forEach((nm, i) => {\n    const start = nm.index + nm[0].length;\n    const end = i + 1 < names.length ? names[i + 1].index : sentence.length;\n    const seg = sentence.slice(start, end);\n    for (const c of seg.matchAll(COND_RE)) {\n      const op = /exceed|above|over|greater|more|higher|>/i.test(c[1]) ? '>' : '<';\n      conds.push({ key: vitalKey(nm[1]), op, limit: Number(c[2]) });\n    }\n  });\n  if (conds.length === 0) return null;\n  const current = {\n    systolic: v.systolic, diastolic: v.diastolic, temp: v.temp_c, spo2: v.spo2, hr: v.heart_rate, glucose: null,\n    map: (v.systolic != null && v.diastolic != null) ? Math.round((v.systolic + 2 * v.diastolic) / 3) : null,\n  };\n  const needAll = /&|\\band\\b/i.test(sentence.replace(/before.*$/i, ''));\n  const results = conds.map(c => {\n    const now = current[c.key];\n    if (now == null) return { ...c, now: null, met: null };\n    return { ...c, now, met: c.op === '>' ? now > c.limit : now < c.limit };\n  });\n  const checkable = results.filter(r => r.met !== null);\n  let reached = false;\n  if (checkable.length > 0) reached = needAll ? checkable.length === results.length && checkable.every(r => r.met) : checkable.some(r => r.met);\n  const nowText = results.map(r => `${VITAL_LABEL[r.key]} ${r.now == null ? 'not measured' : 'now ' + r.now}`).join(', ');\n  return { text: sentence.replace(/\\.$/, ''), reached, checkable: checkable.length > 0, nowText };\n}\n\n// ---------- Main ----------\nconst output = [];\n\nfor (const item of $input.all()) {\n  const v = item.json;\n  const tasks = [];\n  const flags = Array.isArray(v.flags) ? [...v.flags] : [];\n  const medsScheduled = [], medsOngoing = [], medsNeedsChecking = [], giveNow = [];\n  const limitsWatch = [], limitsReached = [];\n  let n = 0;\n\n  function addTask(t) {\n    n += 1;\n    tasks.push({\n      task_id: `${v.handover_id}-T${n}`,\n      handover_id: v.handover_id, patient_id: v.patient_id, room: v.room, ward: v.ward,\n      incoming_nurse: v.incoming_nurse,\n      task_type: t.type, task: t.task,\n      due_time: t.due ? dateTimeText(t.due) : (t.dueText || ''),\n      window_start: t.start && t.type === 'Medication' ? clockText(t.start) : '',\n      window_end: t.end && t.type === 'Medication' ? clockText(t.end) : '',\n      event_start: t.start ? isoManila(t.start) : '',\n      event_end: t.end ? isoManila(t.end) : '',\n      sort_time: t.due ? t.due.getTime() : null,\n      on_calendar: t.calendar ? 'Yes' : 'No',\n      calendar_color_id: t.type === 'Medication' ? '9' : t.type === 'Doctor order' ? '6' : '2',\n      note: t.note || '',\n    });\n  }\n  function scheduleMed(med, h, mi, note) {\n    const due = nextOccurrence(h, mi);\n    addTask({ type: 'Medication', task: med, due, start: new Date(due.getTime() - BEFORE * MIN), end: new Date(due.getTime() + AFTER * MIN), calendar: true, note });\n    medsScheduled.push(`${med} @ ${clockText(due)}`);\n  }\n  function needsChecking(med, why) {\n    addTask({ type: 'Medication', task: med, dueText: 'Needs checking', calendar: false, note: why });\n    medsNeedsChecking.push(`${med} (${why})`);\n    flags.push(`Medicine time unclear: ${med}`);\n  }\n\n  // ----- Medicines -----\n  const meds = Array.isArray(v.medication_schedule) ? v.medication_schedule : [];\n  if (meds.length === 0) flags.push('No medicines listed');\n\n  for (const entry of meds) {\n    const med = String((entry && entry.medication) || 'Unnamed medicine').trim();\n    const raw = entry && entry.time != null ? String(entry.time).trim() : '';\n    const every = findRepeat(raw);\n    const last = raw.match(/last\\s+given\\s+(?:at\\s+)?(.+?)(?:\\)|$)/i);\n    const lastTime = last ? findClockTimes(last[1])[0] : null;\n\n    if (!raw) {\n      needsChecking(med, 'no time written');\n    } else if (/\\bSTAT\\b|\\bimmediately\\b|\\bnow\\b/i.test(raw)) {\n      addTask({ type: 'Medication', task: med, dueText: 'Give now', calendar: false, note: 'STAT' });\n      giveNow.push(med);\n    } else if (/continuous/i.test(raw)) {\n      addTask({ type: 'Medication', task: med, dueText: 'Ongoing', calendar: false, note: 'Continuous' });\n      medsOngoing.push(`${med} (Continuous)`);\n    } else if (/\\bPRN\\b|as\\s+needed/i.test(raw)) {\n      let note = 'As needed';\n      if (every) note += ` (every ${every} hrs)`;\n      if (every && lastTime) note += `; next allowed after ${hourMinText((lastTime.h + every) % 24, lastTime.mi)}`;\n      const reason = raw.match(/\\bfor\\s+(.+)$/i);\n      if (reason) note += `; for ${reason[1]}`;\n      addTask({ type: 'Medication', task: med, dueText: 'As needed', calendar: false, note });\n      medsOngoing.push(`${med} (${note})`);\n    } else if (/weekly|every\\s+(mon|tues|wednes|thurs|fri|satur|sun)day/i.test(raw)) {\n      const dayNames = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];\n      const dm = raw.toLowerCase().match(/(sun|mon|tue|wed|thu|fri|sat)[a-z]*day/);\n      const t = findClockTimes(raw)[0];\n      if (!dm || !t) { needsChecking(med, `unclear weekly time \"${raw}\"`); continue; }\n      const due = nextOccurrence(t.h, t.mi);\n      if (manilaParts(due).wd === dayNames.indexOf(dm[1])) {\n        scheduleMed(med, t.h, t.mi, `Weekly (${raw})`);\n      } else {\n        addTask({ type: 'Medication', task: med, dueText: 'Not due this shift', calendar: false, note: raw });\n        medsOngoing.push(`${med} (${raw}, not due this shift)`);\n      }\n    } else if (every && !findClockTimes(raw.replace(/last\\s+given.*$/i, '')).length) {\n      if (lastTime) {\n        const h = Math.floor(lastTime.h + every) % 24;\n        scheduleMed(med, h, lastTime.mi, `Every ${every} hrs; last given ${hourMinText(lastTime.h, lastTime.mi)}`);\n      } else {\n        needsChecking(med, `repeats every ${every} hrs but no start time`);\n      }\n    } else {\n      const times = findClockTimes(raw);\n      if (times.length === 0) {\n        needsChecking(med, `unclear time \"${raw}\"`);\n      } else {\n        const label = times.length > 1 || /[a-z]{3,}/i.test(raw.replace(/\\b(am|pm|hrs?)\\b/gi, '')) ? raw : '';\n        for (const t of times) scheduleMed(med, t.h, t.mi, label);\n      }\n    }\n  }\n\n  // ----- Doctor's orders -----\n  const orders = String(v.doctor_orders || '');\n  if (!orders) flags.push(\"No doctor's orders\");\n  const sentences = orders\n    .replace(/\\bDr\\.\\s/g, 'Dr~ ')\n    .split(/(?<=[.!?])\\s+/)\n    .map(s => s.replace(/Dr~ /g, 'Dr. ').trim())\n    .filter(Boolean);\n\n  for (const sentence of sentences) {\n    const limit = readLimits(sentence, v);\n    if (limit) {\n      if (limit.reached) limitsReached.push(`${limit.text} (${limit.nowText})`);\n      else limitsWatch.push(`${limit.text} (${limit.checkable ? limit.nowText : 'cannot check from vitals'})`);\n      continue;\n    }\n    const clean = sentence.replace(/\\.$/, '');\n    const times = findClockTimes(sentence);\n    const every = findRepeat(sentence);\n    if (times.length > 0) {\n      for (const t of times) {\n        const due = nextOccurrence(t.h, t.mi);\n        addTask({ type: 'Doctor order', task: clean, due, start: due, end: new Date(due.getTime() + 30 * MIN), calendar: true });\n      }\n    } else if (every) {\n      if (every >= CARE_MIN_HOURS) {\n        const p = manilaParts(NOW);\n        let t = makeManila(p.y, p.mo, p.d, p.h + 1, 0);\n        const until = NOW.getTime() + SHIFT_HOURS * 60 * MIN;\n        while (t.getTime() <= until) {\n          addTask({ type: 'Care check', task: clean, due: t, start: t, end: new Date(t.getTime() + 15 * MIN), calendar: true, note: `Every ${every} hrs` });\n          t = new Date(t.getTime() + every * 60 * MIN);\n        }\n      } else {\n        const label = every < 1 ? `Every ${Math.round(every * 60)} min` : 'Hourly';\n        addTask({ type: 'Care check', task: clean, dueText: label, calendar: false, note: `${label}, too frequent for the calendar` });\n      }\n    } else if (/\\bcontinuous(ly)?\\b/i.test(sentence)) {\n      addTask({ type: 'Care check', task: clean, dueText: 'Ongoing', calendar: false, note: 'Continuous' });\n    }\n  }\n\n  if (limitsReached.length) flags.push('Notify doctor now');\n  if (meds.length === 0 && !orders) flags.push('Incomplete handover');\n\n  output.push({\n    json: {\n      ...v,\n      meds_scheduled: medsScheduled.join('; '),\n      meds_ongoing_or_prn: medsOngoing.join('; '),\n      meds_needs_checking: medsNeedsChecking.join('; '),\n      give_now: giveNow.join('; '),\n      doctor_alert: limitsReached.join('; '),\n      doctor_limits_watch: limitsWatch.join('; '),\n      tasks,\n      task_count: tasks.length,\n      calendar_count: tasks.filter(t => t.on_calendar === 'Yes').length,\n      flags,\n    },\n  });\n}\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1328,
+        128
+      ],
+      "id": "696aca93-e37a-4f75-bf97-1aa1015b0bfe",
+      "name": "Read Medicine Times and Orders"
+    },
+    {
+      "parameters": {
+        "jsCode": "// SCORE URGENCY\n// Scores the vital signs (simplified NEWS2 early warning score),\n// compares it with the nurse's urgency label, and keeps whichever is HIGHER.\n// We never lower the nurse's label.\n// Demo thresholds only, not medical advice.\n\nconst LEVELS = ['Low', 'Medium', 'High', 'Critical'];\nconst RANK = { Low: 1, Medium: 2, High: 3, Critical: 4 };\n\n// Points for each vital sign (same table as the Rules tab in the Sheet)\nfunction spo2Points(v) { if (v == null) return 0; if (v <= 91) return 3; if (v <= 93) return 2; if (v <= 95) return 1; return 0; }\nfunction systolicPoints(v) { if (v == null) return 0; if (v <= 90 || v >= 220) return 3; if (v <= 100) return 2; if (v <= 110) return 1; return 0; }\nfunction heartRatePoints(v) { if (v == null) return 0; if (v <= 40 || v >= 131) return 3; if (v >= 111) return 2; if (v <= 50 || v >= 91) return 1; return 0; }\nfunction tempPoints(v) { if (v == null) return 0; if (v <= 35.0) return 3; if (v >= 39.1) return 2; if (v <= 36.0 || v >= 38.1) return 1; return 0; }\n\n// Reads the nurse's label, even if written oddly (\"medium\", \"Urgent!!\")\nfunction readNurseLabel(raw) {\n  const s = String(raw || '').toLowerCase();\n  if (/critical/.test(s)) return { level: 'Critical', clear: true };\n  if (/\\bhigh\\b/.test(s)) return { level: 'High', clear: true };\n  if (/medium|moderate/.test(s)) return { level: 'Medium', clear: true };\n  if (/\\blow\\b/.test(s)) return { level: 'Low', clear: true };\n  if (/urgent|emergency|stat/.test(s)) return { level: 'High', clear: false };\n  return { level: null, clear: false };\n}\n\n// Flags that mean a head nurse should look at this handover\nconst REVIEW_FLAGS = /^(Needs checking|Medicine time unclear|Vitals missing|Vitals incomplete|Urgency label unclear|No incoming nurse named|Incomplete handover|Review: vitals suggest)/;\n\nconst output = [];\n\nfor (const item of $input.all()) {\n  const v = item.json;\n  const flags = Array.isArray(v.flags) ? [...v.flags] : [];\n\n  // 1. Score the vital signs\n  const parts = [\n    { name: 'SpO2', value: v.spo2, points: spo2Points(v.spo2) },\n    { name: 'Extra oxygen', value: v.on_oxygen, points: v.on_oxygen === 'Yes' ? 2 : 0 },\n    { name: 'Systolic BP', value: v.systolic, points: systolicPoints(v.systolic) },\n    { name: 'Heart rate', value: v.heart_rate, points: heartRatePoints(v.heart_rate) },\n    { name: 'Temp', value: v.temp_c, points: tempPoints(v.temp_c) },\n  ];\n  const score = parts.reduce((sum, p) => sum + p.points, 0);\n  const anyThree = parts.some(p => p.points === 3);\n  let vitalsLevel = score >= 7 ? 'Critical' : (score >= 5 || anyThree) ? 'High' : score >= 1 ? 'Medium' : 'Low';\n  const breakdown = parts.filter(p => p.points > 0).map(p => `${p.name} ${p.value} (+${p.points})`).join(', ') || 'All vitals in normal range';\n\n  // 2. Read the nurse's label\n  const nurse = readNurseLabel(v.nurse_urgency);\n  if (!nurse.clear) flags.push(`Urgency label unclear: \"${v.nurse_urgency || 'blank'}\"`);\n\n  // 3. Final urgency = the higher of the two (never lower the nurse's label)\n  let final = nurse.level && RANK[nurse.level] >= RANK[vitalsLevel] ? nurse.level : vitalsLevel;\n  if (nurse.level && RANK[vitalsLevel] > RANK[nurse.level]) flags.push(`Review: vitals suggest ${vitalsLevel}`);\n\n  // 4. Safety bumps\n  if (v.doctor_alert && RANK[final] < RANK.High) {\n    final = 'High';\n    flags.push(\"Raised to High: doctor's limit reached\");\n  }\n  if (flags.includes('Vitals missing') && RANK[final] < RANK.Medium) final = 'Medium';\n  if (v.systolic != null && v.systolic >= 160) flags.push('High BP');\n\n  // 5. Status for the Sheet\n  const needsReview = flags.some(f => REVIEW_FLAGS.test(f));\n  const status = needsReview ? 'Needs checking' : 'OK';\n\n  // Copy the final urgency onto each task (for the Task Tracker and calendar)\n  const tasks = (v.tasks || []).map(t => ({ ...t, final_urgency: final }));\n\n  output.push({\n    json: {\n      ...v,\n      vitals_score: score,\n      vitals_level: vitalsLevel,\n      score_breakdown: breakdown,\n      nurse_urgency_read: nurse.level || 'Unclear',\n      final_urgency: final,\n      urgency_rank: RANK[final],\n      flags,\n      flags_text: flags.join('; '),\n      status,\n      tasks,\n    },\n  });\n}\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1568,
+        128
+      ],
+      "id": "46716ffd-7922-43f7-beb5-3d358e966dba",
+      "name": "Score Urgency"
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Handover Log",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1808,
+        128
+      ],
+      "id": "0e212a7c-dc61-4eb9-a022-5e3edd7cf318",
+      "name": "Read Log",
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// KEEP NEW ONLY\n// Duplicate protection. Compares today's handovers with the ones already in the Handover Log.\n// 1. Already logged in an earlier run  -> skipped (no new rows, events, or emails)\n// 2. Same handover sent twice today    -> only the first one is kept\n// 3. Same patient, newer handover      -> both kept for history, but only the newest one\n//                                         gets calendar events and goes in the email\n\n// Handover IDs already in the Sheet (from the \"Read Log\" block just before this one)\nconst alreadyLogged = new Set(\n  $input.all().map(i => String((i.json && i.json.handover_id) || '').trim()).filter(Boolean)\n);\n\n// Time this run happened, in Manila time\nconst p = new Date(Date.now() + 8 * 60 * 60 * 1000);\nconst pad = n => String(n).padStart(2, '0');\nconst h12 = ((p.getUTCHours() + 11) % 12) + 1;\nconst processedAt = `${p.getUTCFullYear()}-${pad(p.getUTCMonth() + 1)}-${pad(p.getUTCDate())} ${h12}:${pad(p.getUTCMinutes())} ${p.getUTCHours() < 12 ? 'AM' : 'PM'}`;\n\nconst all = $('Score Urgency').all().map(i => i.json);\nconst seenToday = new Set();\nconst kept = [];\nlet skippedLogged = 0;\nlet skippedRepeat = 0;\n\nfor (const h of all) {\n  if (alreadyLogged.has(h.handover_id)) { skippedLogged += 1; continue; }\n  if (seenToday.has(h.handover_id)) { skippedRepeat += 1; continue; }\n  seenToday.add(h.handover_id);\n  kept.push({ ...h, flags: [...(h.flags || [])] });\n}\n\n// Same patient, more than one handover: newest one wins\nconst newestByPatient = {};\nfor (const h of kept) {\n  if (!h.patient_id) continue;\n  const prev = newestByPatient[h.patient_id];\n  if (!prev || String(h.timestamp_utc) > String(prev.timestamp_utc)) newestByPatient[h.patient_id] = h;\n}\nfor (const h of kept) {\n  const newest = h.patient_id ? newestByPatient[h.patient_id] : h;\n  h.is_latest = newest === h;\n  if (!h.is_latest) h.flags.push(`Replaced by newer handover ${newest.handover_id}`);\n  else if (kept.some(o => o !== h && o.patient_id && o.patient_id === h.patient_id)) h.flags.push('Updated endorsement');\n  h.flags_text = h.flags.join('; ');\n  h.processed_at = processedAt;\n  h.run_received = all.length;\n  h.run_skipped_logged = skippedLogged;\n  h.run_skipped_repeat = skippedRepeat;\n}\n\nreturn kept.map(h => ({ json: h }));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2048,
+        128
+      ],
+      "id": "a337377b-4449-483f-ad9d-e76470ee9c58",
+      "name": "Keep New Only"
+    },
+    {
+      "parameters": {
+        "jsCode": "// MAKE SHEET ROWS\n// Picks out exactly the columns of the \"Handover Log\" tab, in the same names,\n// so the Google Sheets block can match them automatically.\n\nreturn $input.all().map(({ json: h }) => {\n  let doctorAlert = '';\n  if (h.doctor_alert) doctorAlert = 'LIMIT REACHED: ' + h.doctor_alert;\n  else if (h.doctor_limits_watch) doctorAlert = 'Watching: ' + h.doctor_limits_watch;\n\n  return {\n    json: {\n      handover_id: h.handover_id,\n      received_at: h.received_at,\n      ward: h.ward,\n      room: h.room,\n      patient_id: h.patient_id,\n      outgoing_nurse: h.outgoing_nurse,\n      incoming_nurse: h.incoming_nurse,\n      bp: h.bp,\n      heart_rate: h.heart_rate ?? '',\n      spo2: h.spo2 ?? '',\n      on_oxygen: h.on_oxygen,\n      temp_c: h.temp_c ?? '',\n      nurse_urgency: h.nurse_urgency,\n      vitals_score: h.vitals_score,\n      final_urgency: h.final_urgency,\n      flags: h.flags_text || '',\n      meds_scheduled: h.meds_scheduled || '',\n      meds_ongoing_or_prn: h.meds_ongoing_or_prn || '',\n      meds_needs_checking: h.meds_needs_checking || '',\n      doctor_orders: h.doctor_orders,\n      doctor_alert: doctorAlert,\n      status: h.status,\n      processed_at: h.processed_at,\n    },\n  };\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2304,
+        -528
+      ],
+      "id": "a500a422-095c-4dcd-b7df-ab14b989b55b",
+      "name": "Make Sheet Rows"
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Handover Log",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "handover_id"
+          ],
+          "schema": [
+            {
+              "id": "handover_id",
+              "displayName": "handover_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "ward",
+              "displayName": "ward",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "room",
+              "displayName": "room",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "patient_id",
+              "displayName": "patient_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "outgoing_nurse",
+              "displayName": "outgoing_nurse",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "incoming_nurse",
+              "displayName": "incoming_nurse",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "bp",
+              "displayName": "bp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "heart_rate",
+              "displayName": "heart_rate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "spo2",
+              "displayName": "spo2",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "on_oxygen",
+              "displayName": "on_oxygen",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "temp_c",
+              "displayName": "temp_c",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "nurse_urgency",
+              "displayName": "nurse_urgency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "vitals_score",
+              "displayName": "vitals_score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "final_urgency",
+              "displayName": "final_urgency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "flags",
+              "displayName": "flags",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "meds_scheduled",
+              "displayName": "meds_scheduled",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "meds_ongoing_or_prn",
+              "displayName": "meds_ongoing_or_prn",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "meds_needs_checking",
+              "displayName": "meds_needs_checking",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "doctor_orders",
+              "displayName": "doctor_orders",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "doctor_alert",
+              "displayName": "doctor_alert",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "processed_at",
+              "displayName": "processed_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2544,
+        -656
+      ],
+      "id": "65a61e10-ccc0-4661-9ff0-bfd8622582b9",
+      "name": "Log Handover"
+    },
+    {
+      "parameters": {
+        "jsCode": "// MAKE TASK ROWS\n// Turns each patient's task list into one row per task for the \"Task Tracker\" tab.\n// Only the newest handover per patient makes tasks (older ones were replaced).\n// The done / done_by columns are left out on purpose, so a re-run never\n// un-ticks a task a nurse already finished.\n\nconst rows = [];\n\nfor (const { json: h } of $input.all()) {\n  if (h.is_latest === false) continue;\n  for (const t of h.tasks || []) {\n    rows.push({\n      json: {\n        task_id: t.task_id,\n        handover_id: t.handover_id,\n        patient_id: t.patient_id,\n        room: t.room,\n        ward: t.ward,\n        incoming_nurse: t.incoming_nurse,\n        task_type: t.task_type,\n        task: t.task,\n        due_time: t.due_time,\n        window_start: t.window_start,\n        window_end: t.window_end,\n        final_urgency: t.final_urgency || h.final_urgency,\n        on_calendar: t.on_calendar,\n        notes: t.note || '',\n      },\n    });\n  }\n}\n\nreturn rows;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2304,
+        -224
+      ],
+      "id": "3a08a1a8-fb47-4b58-9490-37769371bb0a",
+      "name": "Make Task Rows"
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Task Tracker",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "task_id"
+          ],
+          "schema": [
+            {
+              "id": "task_id",
+              "displayName": "task_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "handover_id",
+              "displayName": "handover_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "patient_id",
+              "displayName": "patient_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "room",
+              "displayName": "room",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "ward",
+              "displayName": "ward",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "incoming_nurse",
+              "displayName": "incoming_nurse",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "task_type",
+              "displayName": "task_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "task",
+              "displayName": "task",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "due_time",
+              "displayName": "due_time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "window_start",
+              "displayName": "window_start",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "window_end",
+              "displayName": "window_end",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "final_urgency",
+              "displayName": "final_urgency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "on_calendar",
+              "displayName": "on_calendar",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "calendar_event_id",
+              "displayName": "calendar_event_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "done",
+              "displayName": "done",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "done_by",
+              "displayName": "done_by",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2544,
+        -224
+      ],
+      "id": "eef88d45-a05b-4d70-ba8c-15a5cfa54bfd",
+      "name": "Add Tasks"
+    },
+    {
+      "parameters": {
+        "jsCode": "// MAKE CALENDAR EVENTS\n// Picks the tasks that belong on the calendar and writes a clear title, start, end, color and description for each one.\n// Three kinds: medication windows, doctor order alerts, care checks.\n// Titles use room and patient ID only, never names (privacy).\n\nconst KIND = { 'Medication': 'Medication window', 'Doctor order': 'Doctor order', 'Care check': 'Care check' };\nconst events = [];\n\nfor (const { json: h } of $input.all()) {\n  if (h.is_latest === false) continue; // replaced by a newer handover\n  for (const t of h.tasks || []) {\n    if (t.on_calendar !== 'Yes' || !t.event_start) continue;\n\n    const urgency = t.final_urgency || h.final_urgency || '';\n    const tag = urgency === 'Critical' ? 'CRITICAL ' : '';\n    const title = `${tag}[Room ${t.room || '?'}] ${t.patient_id || 'No ID'}: ${t.task}`;\n\n    const lines = [\n      `${KIND[t.task_type] || t.task_type} for ${t.patient_id || 'unknown patient'} (Room ${t.room || '?'}, ${t.ward || 'ward unknown'})`,\n      `Due: ${t.due_time}`,\n      t.window_start ? `Give between ${t.window_start} and ${t.window_end}` : '',\n      `Urgency: ${urgency}`,\n      `Incoming nurse: ${t.incoming_nurse || 'not named'}`,\n      t.note ? `Note: ${t.note}` : '',\n      h.doctor_alert ? `DOCTOR'S LIMIT REACHED: ${h.doctor_alert}` : '',\n      '',\n      `Task ID: ${t.task_id}`,\n      'Created by Shift Handover Bot (rule-based, no AI).',\n    ].filter((line, i, arr) => line !== '' || arr[i - 1] !== '');\n\n    events.push({\n      json: {\n        task_id: t.task_id,\n        title,\n        start: t.event_start,\n        end: t.event_end,\n        color_id: t.calendar_color_id,\n        description: lines.join('\\n'),\n      },\n    });\n  }\n}\n\nreturn events;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2304,
+        128
+      ],
+      "id": "93a1d682-8f37-44f7-a99c-82334290f134",
+      "name": "Make Calendar Events"
+    },
+    {
+      "parameters": {
+        "calendar": {
+          "__rl": true,
+          "value": "YOUR_CALENDAR_ID",
+          "mode": "id"
+        },
+        "start": "={{ $json.start }}",
+        "end": "={{ $json.end }}",
+        "additionalFields": {
+          "color": "={{ $json.color_id }}",
+          "description": "={{ $json.description }}",
+          "summary": "={{ $json.title }}"
+        }
+      },
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        2544,
+        128
+      ],
+      "id": "74d7d81f-aba2-4103-9842-1bdd6aed4d4a",
+      "name": "Create Event",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Staff Directory",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2320,
+        480
+      ],
+      "id": "7b0a070b-7405-4d9a-924e-4a32d528cfcf",
+      "name": "Read Staff Directory",
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// BUILD NURSE CHECKLISTS\n// Makes ONE endorsement email per incoming nurse, with all of their patients.\n// Layout: things to act on first, what is due this shift (grouped by hour), then one Kardex-style card per patient, most urgent first.\n// Abnormal vitals get an H (high) or L (low) flag, like a lab report.\n// Recipient comes from the Staff Directory tab. Unknown nurse -> DEFAULT address.\n// No full names anywhere (privacy).\n\n// ---------- Inputs ----------\nconst handovers = $('Keep New Only').all().map(i => i.json).filter(h => h.is_latest !== false);\nconst directoryRows = $input.all().map(i => i.json || {});\nlet S = {};\ntry { S = $('Settings').first().json; } catch (e) { S = {}; }\n\n// ---------- Look ----------\nconst BAND = { Critical: '#B71C1C', High: '#D84315', Medium: '#1F5FA8', Low: '#2E7D32' };\nconst INK = '#222222', MUTE = '#6b6b6b', LINE = '#d6d6d6', RED = '#B71C1C', ORANGE = '#C25100';\n\n// ---------- Helpers ----------\nconst esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\nconst norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();\nconst RANK = { Critical: 4, High: 3, Medium: 2, Low: 1 };\nconst DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];\nconst MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\nfunction manila(ms) {\n  const d = new Date(ms + 8 * 3600 * 1000);\n  const h = d.getUTCHours(), m = d.getUTCMinutes();\n  const h12 = ((h + 11) % 12) + 1, ap = h < 12 ? 'AM' : 'PM';\n  return { d, day: DAYS[d.getUTCDay()], time: `${h12}:${String(m).padStart(2, '0')} ${ap}`, hour: `${h12} ${ap}` };\n}\n// \"As needed (every 4 hrs); next allowed...\" -> \"every 4 hrs; next allowed...\"\nconst tidy = n => String(n || '').replace(/^As needed\\s*/i, '').replace(/^\\((.*?)\\)/, '$1').replace(/^;\\s*/, '').trim();\nconst plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;\n\n// Vital with an H/L flag when it is outside the normal band (same limits as Score Urgency)\nfunction vital(label, shown, value, low, high, unit = '') {\n  if (value == null) return `${label} <span style=\"color:${MUTE};\">not recorded</span>`;\n  let flag = '';\n  if (low != null && value <= low) flag = 'L';\n  if (high != null && value >= high) flag = 'H';\n  return flag\n    ? `${label} <b style=\"color:${RED};\">${esc(shown)}${unit} ${flag}</b>`\n    : `${label} ${esc(shown)}${unit}`;\n}\n\n// ---------- Staff Directory lookup ----------\nconst directory = {};\nlet defaultEmail = S.default_email || 'your-inbox@example.com';\nfor (const r of directoryRows) {\n  if (!r.nurse_name || !r.email) continue;\n  if (norm(r.nurse_name) === 'default') defaultEmail = String(r.email).trim();\n  else directory[norm(r.nurse_name)] = String(r.email).trim();\n}\n\n// ---------- Group patients by incoming nurse ----------\nconst groups = {};\nfor (const h of handovers) {\n  const key = h.incoming_nurse ? h.incoming_nurse : '(No incoming nurse named)';\n  (groups[key] = groups[key] || []).push(h);\n}\n\nconst emails = [];\nconst now = manila(Date.now());\nconst preparedText = `${now.day} ${MONTHS[now.d.getUTCMonth()]} ${now.d.getUTCDate()}, ${now.time}`;\n\nfor (const [nurse, list] of Object.entries(groups)) {\n  const found = directory[norm(nurse)];\n  const to = found || defaultEmail;\n  list.sort((a, b) => (RANK[b.final_urgency] || 0) - (RANK[a.final_urgency] || 0) || String(a.room).localeCompare(String(b.room), undefined, { numeric: true }));\n\n  const counts = { Critical: 0, High: 0, Medium: 0, Low: 0 };\n  list.forEach(h => { counts[h.final_urgency] = (counts[h.final_urgency] || 0) + 1; });\n  const isTest = list.some(h => h.is_test);\n  const countText = ['Critical', 'High', 'Medium', 'Low'].filter(l => counts[l]).map(l => `${counts[l]} ${l.toLowerCase()}`).join(', ');\n\n  // ----- Act on these first -----\n  const first = [];\n  if (!found) {\n    first.push({ color: ORANGE, kind: 'Unassigned', text: nurse.startsWith('(')\n      ? 'No receiving nurse was named, so this went to the ward inbox. Please assign a nurse.'\n      : `${nurse} is not in the Staff Directory, so this went to the ward inbox.` });\n  }\n  for (const h of list) {\n    const rm = `Rm ${h.room || '?'}`;\n    if (h.doctor_alert) first.push({ color: RED, kind: 'Notify doctor', text: `${rm}: ${h.doctor_alert}` });\n    for (const t of h.tasks || []) {\n      if (t.due_time === 'Give now') first.push({ color: RED, kind: 'STAT', text: `${rm}: give ${t.task} now` });\n      if (t.due_time === 'Needs checking') first.push({ color: ORANGE, kind: 'Confirm time', text: `${rm}: ${t.task} (${t.note})` });\n    }\n    for (const f of h.flags || []) {\n      if (/^Review: vitals suggest/.test(f)) first.push({ color: ORANGE, kind: 'Reassess', text: `${rm}: endorsed as ${h.nurse_urgency || 'blank'}, but vitals score is ${h.vitals_score}` });\n      if (/^(Needs checking: no patient ID|Vitals missing|Urgency label unclear|Incomplete handover)/.test(f)) first.push({ color: ORANGE, kind: 'Incomplete', text: `${rm}: ${f}` });\n    }\n  }\n  const firstHtml = first.map(x =>\n    `<tr><td style=\"padding:5px 12px 5px 0;vertical-align:top;white-space:nowrap;font-size:14px;font-weight:bold;color:${x.color};\">${esc(x.kind)}</td>\n     <td style=\"padding:5px 0;vertical-align:top;font-size:14px;color:${INK};\">${esc(x.text)}</td></tr>`).join('');\n\n  // ----- Due this shift, grouped by hour -----\n  const timed = [];\n  for (const h of list) for (const t of h.tasks || []) if (t.sort_time) timed.push({ ...t, urgency: h.final_urgency });\n  timed.sort((a, b) => a.sort_time - b.sort_time);\n  const hours = [];\n  for (const t of timed) {\n    const m = manila(t.sort_time);\n    const key = `${m.day} ${m.hour}`;\n    let g = hours.find(x => x.key === key);\n    if (!g) { g = { key, items: [] }; hours.push(g); }\n    g.items.push(t);\n  }\n  const dueHtml = hours.map(g => `<tr>\n      <td style=\"padding:7px 14px 7px 0;vertical-align:top;white-space:nowrap;font-size:14px;font-weight:bold;color:${INK};border-bottom:1px solid ${LINE};\">${esc(g.key)}</td>\n      <td style=\"padding:7px 0;vertical-align:top;font-size:14px;color:${INK};border-bottom:1px solid ${LINE};line-height:1.5;\">${g.items.map(t =>\n        `<span style=\"color:${BAND[t.urgency] || INK};font-weight:bold;\">Rm ${esc(t.room)}</span> ${esc(t.task)}${t.window_start ? ` <span style=\"color:${MUTE};\">(${esc(t.window_start)} to ${esc(t.window_end)})</span>` : ''}`).join('<br>')}</td>\n    </tr>`).join('');\n\n  // ----- Patient cards -----\n  const field = (label, value) => value\n    ? `<p style=\"margin:0 0 8px;font-size:14px;line-height:1.5;color:${INK};\"><b>${label}</b> ${value}</p>` : '';\n\n  const cards = list.map(h => {\n    const band = BAND[h.final_urgency] || INK;\n    const vitals = [\n      h.systolic == null ? `BP <span style=\"color:${MUTE};\">not recorded</span>`\n        : (h.systolic <= 100 || h.systolic >= 160) ? `BP <b style=\"color:${RED};\">${esc(h.bp)} ${h.systolic <= 100 ? 'L' : 'H'}</b>` : `BP ${esc(h.bp)}`,\n      vital('HR', h.heart_rate, h.heart_rate, 50, 91) + (h.paced === 'Yes' ? ' (paced)' : ''),\n      vital('SpO2', h.spo2, h.spo2, 95, null, '%') + (h.on_oxygen === 'Yes' ? ` <b style=\"color:${RED};\">on O2</b>` : ''),\n      vital('T', h.temp_c, h.temp_c, 36.0, 38.1, '&deg;C'),\n    ].join(' &nbsp;&nbsp; ');\n\n    const meds = (h.tasks || []).filter(t => t.task_type === 'Medication').map(t => {\n      const when = t.sort_time ? manila(t.sort_time).time : t.due_time;\n      const hot = t.due_time === 'Give now' || t.due_time === 'Needs checking';\n      const note = tidy(t.note);\n      const extra = note && note !== t.due_time && !['STAT', 'Continuous'].includes(note) ? ` <span style=\"color:${MUTE};\">(${esc(note)})</span>` : '';\n      return `<tr><td style=\"padding:2px 12px 2px 0;vertical-align:top;white-space:nowrap;font-size:14px;${hot ? `color:${RED};font-weight:bold;` : `color:${MUTE};`}\">${esc(when)}</td><td style=\"padding:2px 0;font-size:14px;color:${INK};\">${esc(t.task)}${extra}</td></tr>`;\n    }).join('');\n\n    const endorsedNote = h.nurse_urgency_read && h.nurse_urgency_read !== h.final_urgency\n      ? `Endorsed as ${esc(h.nurse_urgency || 'blank')}, raised by the rules. ` : '';\n    const limit = h.doctor_alert\n      ? `<b style=\"color:${RED};\">Limit reached.</b> ${esc(h.doctor_alert)}`\n      : h.doctor_limits_watch ? esc(h.doctor_limits_watch) : '';\n\n    return `<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"margin:0 0 18px;border:1px solid ${LINE};border-collapse:collapse;\">\n      <tr><td style=\"background:${band};padding:8px 12px;color:#ffffff;\">\n        <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr>\n          <td style=\"font-size:17px;font-weight:bold;color:#ffffff;\">Rm ${esc(h.room || '?')}</td>\n          <td style=\"text-align:right;font-size:13px;font-weight:bold;color:#ffffff;\">${esc(String(h.final_urgency).toUpperCase())}</td>\n        </tr></table>\n      </td></tr>\n      <tr><td style=\"padding:10px 12px 4px;\">\n        <p style=\"margin:0 0 10px;font-size:13px;color:${MUTE};\">${esc(h.patient_id || 'NO PATIENT ID')}, ${esc(h.ward)}${h.is_test ? ', TEST NOTE' : ''}</p>\n        ${field('Vitals:', `${vitals} <span style=\"color:${MUTE};\">&nbsp; score ${esc(h.vitals_score)}</span>`)}\n        ${endorsedNote ? `<p style=\"margin:0 0 8px;font-size:13px;color:${ORANGE};\">${endorsedNote}</p>` : ''}\n        <p style=\"margin:0 0 2px;font-size:14px;color:${INK};\"><b>Medicines:</b></p>\n        <table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"margin:0 0 8px;\">${meds || `<tr><td style=\"font-size:14px;color:${MUTE};\">None listed</td></tr>`}</table>\n        ${field(\"Doctor's orders:\", esc(h.doctor_orders || 'None written'))}\n        ${field(h.doctor_alert ? \"Doctor's limit:\" : 'Watch for:', limit)}\n        ${field(`From ${esc(String(h.outgoing_nurse || 'outgoing nurse').replace(/,\\s*RN$/, ''))}:`, esc(h.shift_notes || 'No notes'))}\n      </td></tr>\n    </table>`;\n  }).join('');\n\n  const heading = text => `<p style=\"margin:22px 0 6px;font-size:15px;font-weight:bold;color:${INK};\">${text}</p>`;\n\n  const html = `<div style=\"font-family:Arial,Helvetica,sans-serif;color:${INK};max-width:620px;\">\n  <p style=\"margin:0;font-size:19px;font-weight:bold;\">Endorsement for ${esc(nurse.startsWith('(') ? 'the ward (no nurse named)' : nurse)}${isTest ? ' [TEST DATA]' : ''}</p>\n  <p style=\"margin:4px 0 0;font-size:14px;color:${MUTE};\">${plural(list.length, 'patient')} (${countText}). Prepared ${esc(preparedText)}.</p>\n  ${first.length ? heading('Act on these first') + `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\">${firstHtml}</table>` : ''}\n  ${heading('Due this shift')}\n  ${timed.length ? `<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border-top:1px solid ${LINE};\">${dueHtml}</table>` : `<p style=\"margin:0;font-size:14px;color:${MUTE};\">No timed tasks.</p>`}\n  <p style=\"margin:6px 0 0;font-size:12px;color:${MUTE};\">Times in brackets are the giving window. Every timed task is also in the Ward Reminders calendar.</p>\n  ${heading('Patients')}\n  ${cards}\n  <p style=\"margin:6px 0 0;font-size:12px;color:${MUTE};\">H = high, L = low compared to normal range. Please verify against the patient chart.</p>\n</div>`;\n\n  const top = ['Critical', 'High', 'Medium', 'Low'].find(l => counts[l]) || 'Low';\n  const subject = `${isTest ? '[TEST] ' : ''}${found ? '' : '[Unassigned] '}Endorsement: ${plural(list.length, 'patient')}, ${counts[top]} ${top.toLowerCase()}${first.length ? `, ${first.length} to act on first` : ''}`;\n\n  emails.push({\n    json: {\n      to,\n      nurse,\n      subject,\n      html,\n      patient_count: list.length,\n      critical_count: counts.Critical,\n      do_first_count: first.length,\n      routed_to_default: !found,\n    },\n  });\n}\n\n// Nurses with the most urgent patients get their email first\nemails.sort((a, b) => b.json.critical_count - a.json.critical_count || b.json.do_first_count - a.json.do_first_count);\nreturn emails;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2544,
+        480
+      ],
+      "id": "9ebd04f2-9f66-4cdb-a9ec-b5c7faf5df7b",
+      "name": "Build Nurse Checklists"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false,
+          "senderName": "Shift Handover Bot"
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2784,
+        480
+      ],
+      "id": "4a704041-ed2e-47c9-811b-a0e0b4613a70",
+      "name": "Send Checklist",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "5c53a86e-2713-4dfb-b228-e966b0ab02bc",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "Needs checking",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.4,
+      "position": [
+        2544,
+        -416
+      ],
+      "id": "ca47b20a-4b40-4ed1-95a1-a862c0e882bb",
+      "name": "Needs Checking?"
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Needs Review",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "handover_id"
+          ],
+          "schema": [
+            {
+              "id": "handover_id",
+              "displayName": "handover_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ward",
+              "displayName": "ward",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "room",
+              "displayName": "room",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "patient_id",
+              "displayName": "patient_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "outgoing_nurse",
+              "displayName": "outgoing_nurse",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "incoming_nurse",
+              "displayName": "incoming_nurse",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "bp",
+              "displayName": "bp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "heart_rate",
+              "displayName": "heart_rate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "spo2",
+              "displayName": "spo2",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "on_oxygen",
+              "displayName": "on_oxygen",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "temp_c",
+              "displayName": "temp_c",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "nurse_urgency",
+              "displayName": "nurse_urgency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "vitals_score",
+              "displayName": "vitals_score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "final_urgency",
+              "displayName": "final_urgency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "flags",
+              "displayName": "flags",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "meds_scheduled",
+              "displayName": "meds_scheduled",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "meds_ongoing_or_prn",
+              "displayName": "meds_ongoing_or_prn",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "meds_needs_checking",
+              "displayName": "meds_needs_checking",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "doctor_orders",
+              "displayName": "doctor_orders",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "doctor_alert",
+              "displayName": "doctor_alert",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "processed_at",
+              "displayName": "processed_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewed_by",
+              "displayName": "reviewed_by",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "review_notes",
+              "displayName": "review_notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2784,
+        -416
+      ],
+      "id": "a495fd95-3ee2-42c5-9757-22a65fcc4b50",
+      "name": "Add to Needs Review"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.final_urgency }}",
+                    "rightValue": "Critical",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "5b22432f-1b85-42eb-be9c-1fa84f6f5657"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Critical"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "Not Critical"
+        }
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        2320,
+        976
+      ],
+      "id": "e31fd3bc-2525-49d7-b501-c7bce1a864e9",
+      "name": "Route by Urgency"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2560,
+        1072
+      ],
+      "id": "d2dd2a5f-f7b7-49d6-8eb3-0b38757f65f7",
+      "name": "Not critical: covered in endorsement"
+    },
+    {
+      "parameters": {
+        "jsCode": "// BUILD CRITICAL ALERT\n// Runs only for patients the \"Route by Urgency\" switch sent down the Critical path.\n// Makes ONE short alert email per Critical patient for the head nurse, so the sickest patients are seen right away instead of waiting in the normal checklist.\n\nlet S = {};\ntry { S = $('Settings').first().json; } catch (e) { S = {}; }\nconst TO = S.head_nurse_email || S.default_email || 'your-inbox@example.com';\n\nconst RED = '#B71C1C', ORANGE = '#C25100', INK = '#222222', MUTE = '#6b6b6b', LINE = '#d6d6d6';\nconst esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\nconst DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];\nfunction manila(ms) {\n  const d = new Date(ms + 8 * 3600 * 1000);\n  const h = d.getUTCHours(), m = d.getUTCMinutes();\n  return `${DAYS[d.getUTCDay()]} ${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;\n}\nconst nurseName = n => String(n || '').replace(/,\\s*RN$/, '');\n\n// Same H / L flags as the endorsement email\nfunction flagged(label, shown, value, low, high, unit = '') {\n  if (value == null) return `${label} <span style=\"color:${MUTE};\">not recorded</span>`;\n  const f = low != null && value <= low ? 'L' : high != null && value >= high ? 'H' : '';\n  return f ? `${label} <b style=\"color:${RED};\">${esc(shown)}${unit} ${f}</b>` : `${label} ${esc(shown)}${unit}`;\n}\n\nconst alerts = [];\n\nfor (const { json: h } of $input.all()) {\n  if (h.final_urgency !== 'Critical' || h.is_latest === false) continue;\n\n  const rm = `Rm ${h.room || '?'}`;\n  const pid = h.patient_id || 'NO PATIENT ID';\n  const incoming = h.incoming_nurse ? nurseName(h.incoming_nurse) : 'No receiving nurse named';\n\n  // Why is this patient Critical?\n  const why = h.nurse_urgency_read === 'Critical'\n    ? `Endorsed as Critical by ${esc(nurseName(h.outgoing_nurse))}.`\n    : `Endorsed as ${esc(h.nurse_urgency || 'blank')}, but the vitals score of ${esc(h.vitals_score)} puts this patient at Critical. Please reassess.`;\n\n  // Things to do now\n  const now = [];\n  for (const t of h.tasks || []) {\n    if (t.due_time === 'Give now') now.push(`<b style=\"color:${RED};\">STAT:</b> give ${esc(t.task)} now`);\n    if (t.due_time === 'Needs checking') now.push(`<b style=\"color:${ORANGE};\">Confirm time:</b> ${esc(t.task)} (${esc(t.note)})`);\n  }\n  if (h.doctor_alert) now.unshift(`<b style=\"color:${RED};\">Notify doctor:</b> ${esc(h.doctor_alert)}`);\n  if (!h.incoming_nurse) now.push(`<b style=\"color:${ORANGE};\">Unassigned:</b> no receiving nurse was named. Please assign one.`);\n\n  // Next 3 timed tasks\n  const next = (h.tasks || []).filter(t => t.sort_time).sort((a, b) => a.sort_time - b.sort_time).slice(0, 3)\n    .map(t => `<tr><td style=\"padding:3px 12px 3px 0;white-space:nowrap;font-size:14px;color:${MUTE};vertical-align:top;\">${esc(manila(t.sort_time))}</td><td style=\"padding:3px 0;font-size:14px;color:${INK};\">${esc(t.task)}</td></tr>`).join('');\n\n  const ongoing = (h.tasks || []).filter(t => t.task_type === 'Medication' && t.due_time === 'Ongoing').map(t => esc(t.task)).join('; ');\n\n  const vitals = [\n    h.systolic == null ? `BP <span style=\"color:${MUTE};\">not recorded</span>`\n      : (h.systolic <= 100 || h.systolic >= 160) ? `BP <b style=\"color:${RED};\">${esc(h.bp)} ${h.systolic <= 100 ? 'L' : 'H'}</b>` : `BP ${esc(h.bp)}`,\n    flagged('HR', h.heart_rate, h.heart_rate, 50, 91) + (h.paced === 'Yes' ? ' (paced)' : ''),\n    flagged('SpO2', h.spo2, h.spo2, 95, null, '%') + (h.on_oxygen === 'Yes' ? ` <b style=\"color:${RED};\">on O2</b>` : ''),\n    flagged('T', h.temp_c, h.temp_c, 36.0, 38.1, '&deg;C'),\n  ].join(' &nbsp;&nbsp; ');\n\n  const field = (label, value) => value\n    ? `<p style=\"margin:0 0 8px;font-size:14px;line-height:1.5;color:${INK};\"><b>${label}</b> ${value}</p>` : '';\n\n  const html = `<div style=\"font-family:Arial,Helvetica,sans-serif;color:${INK};max-width:620px;\">\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border:1px solid ${LINE};border-collapse:collapse;\">\n    <tr><td style=\"background:${RED};padding:8px 12px;\">\n      <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr>\n        <td style=\"font-size:17px;font-weight:bold;color:#ffffff;\">${esc(rm)}</td>\n        <td style=\"text-align:right;font-size:13px;font-weight:bold;color:#ffffff;\">CRITICAL${h.is_test ? ' (TEST)' : ''}</td>\n      </tr></table>\n    </td></tr>\n    <tr><td style=\"padding:12px 12px 4px;\">\n      <p style=\"margin:0 0 10px;font-size:13px;color:${MUTE};\">${esc(pid)}, ${esc(h.ward)}. Receiving nurse: ${esc(incoming)}.</p>\n      <p style=\"margin:0 0 10px;font-size:14px;color:${INK};\">${why}</p>\n      ${field('Vitals:', `${vitals} <span style=\"color:${MUTE};\">&nbsp; score ${esc(h.vitals_score)}</span>`)}\n      ${now.length ? `<p style=\"margin:0 0 4px;font-size:14px;color:${INK};\"><b>Act now:</b></p><p style=\"margin:0 0 8px;font-size:14px;line-height:1.6;color:${INK};\">${now.join('<br>')}</p>` : ''}\n      ${field(h.doctor_alert ? \"Doctor's limit:\" : 'Watch for:', h.doctor_alert ? '' : esc(h.doctor_limits_watch || ''))}\n      ${field('Running now:', ongoing)}\n      ${next ? `<p style=\"margin:0 0 2px;font-size:14px;color:${INK};\"><b>Next due:</b></p><table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"margin:0 0 8px;\">${next}</table>` : ''}\n      ${field(\"Doctor's orders:\", esc(h.doctor_orders || 'None written'))}\n      ${field(`From ${esc(nurseName(h.outgoing_nurse) || 'outgoing nurse')}:`, esc(h.shift_notes || 'No notes'))}\n    </td></tr>\n  </table>\n  <p style=\"margin:8px 0 0;font-size:12px;color:${MUTE};\">Sent to the head nurse because this patient was rated Critical. The receiving nurse also has this patient at the top of their endorsement. Please verify against the patient chart.</p>\n</div>`;\n\n  alerts.push({\n    json: {\n      to: TO,\n      subject: `${h.is_test ? '[TEST] ' : ''}CRITICAL: ${rm}, ${pid} (${incoming})`,\n      html,\n      handover_id: h.handover_id,\n      room: h.room,\n      patient_id: h.patient_id,\n    },\n  });\n}\n\nreturn alerts;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2560,
+        864
+      ],
+      "id": "f2bc4c9b-4c98-4b32-ab55-d019691edf29",
+      "name": "Build Critical Alert"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false,
+          "senderName": "Shift Handover Bot"
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2784,
+        864
+      ],
+      "id": "ac2ec71c-865c-469c-b1e6-6d0cad6146e0",
+      "name": "Critical Alert",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Settings').first().json.default_email }}",
+        "subject": "Shift handover workflow could not get the endorsements",
+        "emailType": "text",
+        "message": "=The workflow ran at {{ $now.setZone('Asia/Manila').toFormat('yyyy-LL-dd h:mm a') }} but could not get the handover notes from the data link.  No endorsements, reminders, or alerts were sent.  Details: {{ $json.error?.message ?? JSON.stringify($json.error) }}  Please check the data link, then run the workflow again.",
+        "options": {
+          "appendAttribution": false,
+          "senderName": "Shift Handover Bot"
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        624,
+        528
+      ],
+      "id": "fecfe9f8-0ecd-4974-90d5-e5dff18df816",
+      "name": "Alert Team",
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// MAKE RUN LOG ROW\n// The shift log. Writes ONE row every time the workflow runs, even when there is nothing new (for example \"20 received, 0 new, 20 already logged\").\n// It sits right after \"Read Log\", so it runs before anything is skipped.\n\nlet S = {};\ntry { S = $('Settings').first().json; } catch (e) { S = {}; }\n\n// Handover IDs already in the Handover Log (this block's input is \"Read Log\")\nconst alreadyLogged = new Set(\n  $input.all().map(i => String((i.json && i.json.handover_id) || '').trim()).filter(Boolean)\n);\nconst all = $('Score Urgency').all().map(i => i.json);\n\n// Same rules as Keep New Only\nconst seen = new Set();\nconst fresh = [];\nlet skippedLogged = 0, skippedRepeat = 0;\nfor (const h of all) {\n  if (alreadyLogged.has(h.handover_id)) { skippedLogged += 1; continue; }\n  if (seen.has(h.handover_id)) { skippedRepeat += 1; continue; }\n  seen.add(h.handover_id);\n  fresh.push(h);\n}\nconst newest = {};\nfor (const h of fresh) {\n  if (!h.patient_id) continue;\n  if (!newest[h.patient_id] || String(h.timestamp_utc) > String(newest[h.patient_id].timestamp_utc)) newest[h.patient_id] = h;\n}\nconst latest = fresh.filter(h => !h.patient_id || newest[h.patient_id] === h);\n\nconst count = level => fresh.filter(h => h.final_urgency === level).length;\nconst sum = key => latest.reduce((n, h) => n + (Number(h[key]) || 0), 0);\nconst nurses = new Set(latest.map(h => h.incoming_nurse || '(none)'));\nconst critical = latest.filter(h => h.final_urgency === 'Critical');\nconst review = fresh.filter(h => h.status === 'Needs checking');\n\n// Manila time\nconst d = new Date(Date.now() + 8 * 3600 * 1000);\nconst pad = n => String(n).padStart(2, '0');\nconst hr = d.getUTCHours();\nconst runAt = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${((hr + 11) % 12) + 1}:${pad(d.getUTCMinutes())} ${hr < 12 ? 'AM' : 'PM'}`;\n\nconst isTest = S.test_mode === true || String(S.test_mode).toLowerCase() === 'true' || all.some(h => h.is_test);\n\nlet status, notes;\nif (fresh.length === 0) {\n  status = 'Nothing new';\n  notes = `All ${all.length} handovers were already logged. No rows, reminders, or emails were created.`;\n} else {\n  status = 'Processed';\n  const bits = [];\n  if (skippedLogged) bits.push(`${skippedLogged} already logged`);\n  if (skippedRepeat) bits.push(`${skippedRepeat} sent twice`);\n  if (fresh.length > latest.length) bits.push(`${fresh.length - latest.length} replaced by a newer handover`);\n  notes = bits.length ? `Skipped or replaced: ${bits.join(', ')}.` : 'All handovers were new.';\n}\n\nreturn [{\n  json: {\n    run_at: runAt,\n    mode: isTest ? 'Test' : 'Live',\n    status,\n    handovers_received: all.length,\n    new_handovers: fresh.length,\n    skipped_already_logged: skippedLogged,\n    skipped_repeats: skippedRepeat,\n    critical: count('Critical'),\n    high: count('High'),\n    medium: count('Medium'),\n    low: count('Low'),\n    needs_checking: review.length,\n    tasks_created: sum('task_count'),\n    calendar_events: sum('calendar_count'),\n    endorsement_emails: latest.length ? nurses.size : 0,\n    critical_alerts: critical.length,\n    critical_rooms: critical.map(h => `Rm ${h.room || '?'}`).join(', '),\n    notes,\n  },\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1808,
+        528
+      ],
+      "id": "9de9ec7b-3468-46a7-a4f2-7ad8c5f83eb3",
+      "name": "Make Run Log Row"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Run Log",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "run_at",
+              "displayName": "run_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "mode",
+              "displayName": "mode",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "handovers_received",
+              "displayName": "handovers_received",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "new_handovers",
+              "displayName": "new_handovers",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "skipped_already_logged",
+              "displayName": "skipped_already_logged",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "skipped_repeats",
+              "displayName": "skipped_repeats",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "critical",
+              "displayName": "critical",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "high",
+              "displayName": "high",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "medium",
+              "displayName": "medium",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "low",
+              "displayName": "low",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "needs_checking",
+              "displayName": "needs_checking",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "tasks_created",
+              "displayName": "tasks_created",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "calendar_events",
+              "displayName": "calendar_events",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "endorsement_emails",
+              "displayName": "endorsement_emails",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "critical_alerts",
+              "displayName": "critical_alerts",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "critical_rooms",
+              "displayName": "critical_rooms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1808,
+        752
+      ],
+      "id": "ccc45132-e9a0-4d68-9705-6598e77a3d76",
+      "name": "Add to Run Log"
+    },
+    {
+      "parameters": {
+        "jsCode": "// BUILD SHIFT SUMMARY\n// One short email to the head nurse after each run that had new handovers: the counts from the Run Log row, which rooms are Critical, and which handovers need checking. Sends nothing when the run had nothing new. \n\nlet S = {};\ntry { S = $('Settings').first().json; } catch (e) { S = {}; }\nconst r = $('Make Run Log Row').first().json;\nif (!r.new_handovers) return [];\n\n// Same \"new\" rule as Keep New Only, to list the rooms\nconst logged = new Set($('Read Log').all().map(i => String((i.json && i.json.handover_id) || '').trim()).filter(Boolean));\nconst seen = new Set();\nconst fresh = [];\nfor (const { json: h } of $('Score Urgency').all()) {\n  if (logged.has(h.handover_id) || seen.has(h.handover_id)) continue;\n  seen.add(h.handover_id);\n  fresh.push(h);\n}\n\nconst RED = '#B71C1C', ORANGE = '#C25100', INK = '#222222', MUTE = '#6b6b6b', LINE = '#d6d6d6';\nconst esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\nconst nurseName = n => n ? String(n).replace(/,\\s*RN$/, '') : 'no nurse named';\nconst plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;\n\nconst cell = (text, extra = '') => `<td style=\"padding:6px 12px 6px 0;font-size:14px;color:${INK};vertical-align:top;border-bottom:1px solid ${LINE};${extra}\">${text}</td>`;\nconst heading = t => `<p style=\"margin:20px 0 6px;font-size:15px;font-weight:bold;color:${INK};\">${t}</p>`;\n\nconst counts = [\n  ['Endorsements received', r.handovers_received],\n  ['New this run', r.new_handovers],\n  ['Already logged (skipped)', r.skipped_already_logged],\n  ['Critical / High / Medium / Low', `<b style=\"color:${RED};\">${r.critical}</b> / ${r.high} / ${r.medium} / ${r.low}`],\n  ['Need checking', r.needs_checking ? `<b style=\"color:${ORANGE};\">${r.needs_checking}</b>` : '0'],\n  ['Tasks in Task Tracker', r.tasks_created],\n  ['Calendar reminders', r.calendar_events],\n  ['Endorsement emails sent', r.endorsement_emails],\n].map(([k, v]) => `<tr>${cell(k, `color:${MUTE};`)}${cell(v)}</tr>`).join('');\n\nconst critical = fresh.filter(h => h.final_urgency === 'Critical' && h.is_latest !== false)\n  .map(h => `<tr>${cell(`<b style=\"color:${RED};\">Rm ${esc(h.room || '?')}</b>`, 'white-space:nowrap;')}${cell(`${esc(h.patient_id || 'NO PATIENT ID')}, ${esc(h.ward)}<br><span style=\"color:${MUTE};\">Receiving: ${esc(nurseName(h.incoming_nurse))}. Vitals score ${esc(h.vitals_score)}.</span>`)}</tr>`).join('');\n\nconst review = fresh.filter(h => h.status === 'Needs checking')\n  .map(h => `<tr>${cell(`<b style=\"color:${ORANGE};\">Rm ${esc(h.room || '?')}</b>`, 'white-space:nowrap;')}${cell(`${esc(h.patient_id || 'NO PATIENT ID')}<br><span style=\"color:${MUTE};\">${esc((h.flags || []).join('; '))}</span>`)}</tr>`).join('');\n\nconst html = `<div style=\"font-family:Arial,Helvetica,sans-serif;color:${INK};max-width:620px;\">\n  <p style=\"margin:0;font-size:19px;font-weight:bold;\">Shift summary${r.mode === 'Test' ? ' [TEST DATA]' : ''}</p>\n  <p style=\"margin:4px 0 0;font-size:14px;color:${MUTE};\">Workflow run at ${esc(r.run_at)}. ${esc(r.notes)}</p>\n  ${heading('This run')}\n  <table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"border-top:1px solid ${LINE};\">${counts}</table>\n  ${critical ? heading(`Critical patients (${r.critical_alerts})`) + `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"border-top:1px solid ${LINE};\">${critical}</table>` : ''}\n  ${review ? heading(`Need checking (${r.needs_checking})`) + `<p style=\"margin:0 0 6px;font-size:13px;color:${MUTE};\">Also listed in the Needs Review tab.</p><table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"border-top:1px solid ${LINE};\">${review}</table>` : ''}\n  <p style=\"margin:18px 0 0;font-size:12px;color:${MUTE};\">Each Critical patient also got a separate alert. Every run is recorded in the Run Log tab.${S.sheet_url ? ` <a href=\"${esc(S.sheet_url)}\" style=\"color:${INK};\">Open the sheet</a>.` : ''}</p>\n</div>`;\n\nconst subject = `${r.mode === 'Test' ? '[TEST] ' : ''}Shift summary: ${plural(r.new_handovers, 'endorsement')}, ${r.critical} critical, ${r.needs_checking} to check`;\n\nreturn [{ json: { to: S.head_nurse_email || S.default_email || 'your-inbox@example.com', subject, html } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1808,
+        976
+      ],
+      "id": "5f5a7894-3e3d-4bf4-8c00-b8da4a221ae1",
+      "name": "Build Shift Summary"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false,
+          "senderName": "Shift Handover Bot"
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1808,
+        1216
+      ],
+      "id": "4293c986-b88d-4264-8398-3215054ebecb",
+      "name": "Shift Summary",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ADD TEST NOTES\n// Test mode for the demo. When \"test_mode\" in the Settings block is true, this adds 11 messy handovers we wrote ourselves AFTER the official ones, to show how the workflow handles bad input: blank times, \"2000H\", a repeat, no patient ID, missing vitals, a Low label on a very sick patient, and more.\n// Every test ID contains \"TEST\", so it is marked [TEST] in the Sheet, calendar and emails.\n// When test_mode is false (the real submission), the official data passes through untouched.\n\nlet S = {};\ntry { S = $('Settings').first().json; } catch (e) { S = {}; }\nconst testMode = S.test_mode === true || String(S.test_mode).toLowerCase() === 'true';\n\nconst official = $input.all();\nif (!testMode) return official;\n\nconst TEST_NOTES = [\n  {\"handover_id\":\"HND-TEST-001\",\"timestamp\":\"2026-10-26T09:00:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Alpha, RN\",\"incoming_nurse\":\"Nurse Test Bravo, RN\",\"ward\":\"Medical Ward - Ward 7\"},\"patient\":{\"patient_id\":\"PT-70001\",\"full_name\":\"Test Patient One\",\"room_number\":\"701\",\"vitals\":\"BP: 128/80, HR: 78, SpO2: 98%, Temp: 36.9°C\",\"urgency_level\":\"Medium\",\"medication_schedule\":[{\"medication\":\"Cefuroxime 750mg IV\",\"time\":\"\"},{\"medication\":\"Paracetamol 500mg Oral\",\"time\":\"08:00 AM\"}],\"doctor_orders\":\"Continue IV antibiotics. Monitor temperature every 4 hours.\",\"shift_notes\":\"Patient comfortable. No complaints overnight.\"}},\n  {\"handover_id\":\"HND-TEST-002\",\"timestamp\":\"2026-10-26T09:05:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Alpha, RN\",\"incoming_nurse\":\"Nurse Test Bravo, RN\",\"ward\":\"Medical Ward - Ward 7\"},\"patient\":{\"patient_id\":\"PT-70002\",\"full_name\":\"Test Patient Two\",\"room_number\":\"702\",\"vitals\":\"BP: 130/82, HR: 80, SpO2: 97%, Temp: 37.0°C\",\"urgency_level\":\"Low\",\"medication_schedule\":[{\"medication\":\"Metformin 500mg Oral\"}],\"doctor_orders\":\"Diabetic diet. Fingerstick glucose before meals.\",\"shift_notes\":\"Stable.\"}},\n  {\"handover_id\":\"HND-TEST-003\",\"timestamp\":\"2026-10-26T09:10:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Alpha, RN\",\"incoming_nurse\":\"Nurse Test Bravo, RN\",\"ward\":\"Medical Ward - Ward 7\"},\"patient\":{\"patient_id\":\"PT-70003\",\"full_name\":\"Test Patient Three\",\"room_number\":\"703\",\"vitals\":\"BP: 118/76, HR: 72, SpO2: 99%, Temp: 36.7°C\",\"urgency_level\":\"Low\",\"medication_schedule\":[{\"medication\":\"Amlodipine 5mg Oral\",\"time\":\"09:00 AM\"}],\"doctor_orders\":\"May go home tomorrow if stable.\",\"shift_notes\":\"Ambulating independently.\"}},\n  {\"handover_id\":\"HND-TEST-003\",\"timestamp\":\"2026-10-26T09:10:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Alpha, RN\",\"incoming_nurse\":\"Nurse Test Bravo, RN\",\"ward\":\"Medical Ward - Ward 7\"},\"patient\":{\"patient_id\":\"PT-70003\",\"full_name\":\"Test Patient Three\",\"room_number\":\"703\",\"vitals\":\"BP: 118/76, HR: 72, SpO2: 99%, Temp: 36.7°C\",\"urgency_level\":\"Low\",\"medication_schedule\":[{\"medication\":\"Amlodipine 5mg Oral\",\"time\":\"09:00 AM\"}],\"doctor_orders\":\"May go home tomorrow if stable.\",\"shift_notes\":\"Ambulating independently.\"}},\n  {\"handover_id\":\"HND-TEST-004\",\"timestamp\":\"2026-10-26T09:40:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Alpha, RN\",\"incoming_nurse\":\"Nurse Test Bravo, RN\",\"ward\":\"Medical Ward - Ward 7\"},\"patient\":{\"patient_id\":\"PT-70003\",\"full_name\":\"Test Patient Three\",\"room_number\":\"703\",\"vitals\":\"BP: 158/96, HR: 94, SpO2: 96%, Temp: 37.6°C\",\"urgency_level\":\"High\",\"medication_schedule\":[{\"medication\":\"Amlodipine 5mg Oral\",\"time\":\"09:00 AM\"},{\"medication\":\"Captopril 25mg Sublingual\",\"time\":\"10:00 AM\"}],\"doctor_orders\":\"BP spike. Recheck BP every 30 minutes. Hold discharge.\",\"shift_notes\":\"Updated endorsement: BP rose at 09:30 AM, patient reports headache.\"}},\n  {\"handover_id\":\"HND-TEST-005\",\"timestamp\":\"2026-10-26T09:15:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Alpha, RN\",\"incoming_nurse\":\"Nurse Test Bravo, RN\",\"ward\":\"Medical Ward - Ward 7\"},\"patient\":{\"patient_id\":\"\",\"full_name\":\"Test Patient Five\",\"room_number\":\"705\",\"vitals\":\"BP: 122/78, HR: 76, SpO2: 98%, Temp: 36.8°C\",\"urgency_level\":\"Medium\",\"medication_schedule\":[{\"medication\":\"Omeprazole 40mg Oral\",\"time\":\"07:00 AM\"}],\"doctor_orders\":\"Continue current meds.\",\"shift_notes\":\"No issues.\"}},\n  {\"handover_id\":\"HND-TEST-006\",\"timestamp\":\"2026-10-26T09:20:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Charlie, RN\",\"incoming_nurse\":\"Nurse Test Delta, RN\",\"ward\":\"Surgical Ward - Ward 8\"},\"patient\":{\"patient_id\":\"PT-70006\",\"full_name\":\"Test Patient Six\",\"room_number\":\"806\",\"vitals\":\"BP: 126/80, HR: 82, SpO2: 97%, Temp: 37.2°C\",\"urgency_level\":\"Medium\",\"medication_schedule\":[{\"medication\":\"Ketorolac 30mg IV\",\"time\":\"2000H\"},{\"medication\":\"Cefazolin 1g IV\",\"time\":\"8pm\"},{\"medication\":\"Tramadol 50mg Oral\",\"time\":\"q6h\"}],\"doctor_orders\":\"Post-op day 1. Ambulate as tolerated.\",\"shift_notes\":\"Pain 4/10. Incision clean.\"}},\n  {\"handover_id\":\"HND-TEST-007\",\"timestamp\":\"2026-10-26T09:25:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Charlie, RN\",\"incoming_nurse\":\"Nurse Test Delta, RN\",\"ward\":\"Surgical Ward - Ward 8\"},\"patient\":{\"patient_id\":\"PT-70007\",\"full_name\":\"Test Patient Seven\",\"room_number\":\"807\",\"vitals\":\"BP 165/100 HR 88 SpO2 95 Temp 37.0\",\"urgency_level\":\"Medium\",\"medication_schedule\":[{\"medication\":\"Losartan 50mg Oral\",\"time\":\"08:00 AM\"}],\"doctor_orders\":\"Notify Dr. Reyes immediately if systolic BP exceeds 160.\",\"shift_notes\":\"Patient anxious about surgery tomorrow.\"}},\n  {\"handover_id\":\"HND-TEST-008\",\"timestamp\":\"2026-10-26T09:30:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Charlie, RN\",\"incoming_nurse\":\"Nurse Test Delta, RN\",\"ward\":\"Surgical Ward - Ward 8\"},\"patient\":{\"patient_id\":\"PT-70008\",\"full_name\":\"Test Patient Eight\",\"room_number\":\"808\",\"vitals\":\"Patient refused vitals at 06:00 AM\",\"urgency_level\":\"Urgent!!\",\"medication_schedule\":[],\"doctor_orders\":\"\",\"shift_notes\":\"Patient refused morning assessment. Will retry.\"}},\n  {\"handover_id\":\"HND-TEST-009\",\"timestamp\":\"2026-10-26T09:35:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Charlie, RN\",\"incoming_nurse\":\"\",\"ward\":\"Surgical Ward - Ward 8\"},\"patient\":{\"patient_id\":\"PT-70009\",\"full_name\":\"Test Patient Nine\",\"room_number\":\"809\",\"vitals\":\"BP: 92/58, HR: 118, SpO2: 91%, Temp: 38.9°C\",\"urgency_level\":\"Low\",\"medication_schedule\":[{\"medication\":\"Ceftriaxone 1g IV\",\"time\":\"02:00 AM\"},{\"medication\":\"IV Normal Saline bolus 500mL\",\"time\":\"STAT\"}],\"doctor_orders\":\"Sepsis screen. Blood cultures before antibiotics. Notify if temp > 38.5°C & BP < 90/60.\",\"shift_notes\":\"Patient shivering at 05:00 AM. <Family at bedside>\"}},\n  {\"handover_id\":\"HND-TEST-010\",\"timestamp\":\"2026-10-26T09:45:00Z\",\"nurse\":{\"outgoing_nurse\":\"Nurse Test Echo, RN\",\"incoming_nurse\":\"Nurse Test Foxtrot, RN\",\"ward\":\"Pediatrics - Ward 9\"},\"patient\":{\"patient_id\":\"pt70010\",\"full_name\":\"Test Patient Ten\",\"room_number\":\"910\",\"vitals\":\"BP: 100/64, HR: 104, SpO2: 97%, Temp: 37.8°C\",\"urgency_level\":\"medium\",\"medication_schedule\":[{\"medication\":\"Salbutamol Nebulizer 2.5mg\",\"time\":\"every 6 hours, last given 06:00 AM\"},{\"medication\":\"Zinc Syrup 5mL\",\"time\":\"after lunch\"}],\"doctor_orders\":\"Monitor respiratory rate hourly. Pa-check ang O2 sat kung bumaba sa 94%.\",\"shift_notes\":\"Mild wheezing. Mother at bedside.\"}}\n];\n\nreturn [...official, ...TEST_NOTES.map(n => ({ json: n }))];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        864,
+        128
+      ],
+      "id": "ae716d04-cfa3-4ac2-be1b-c9c6b059dc57",
+      "name": "Add Test Notes"
+    },
+    {
+      "parameters": {
+        "content": "# 1. Get the endorsements\n\n## From the official data link. Test notes only when test_mode is on.",
+        "height": 320,
+        "width": 1120,
+        "color": 5
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -112,
+        -16
+      ],
+      "id": "01b2f0a3-6a44-41af-bef1-9aa92b744732",
+      "name": "Sticky Note"
+    },
+    {
+      "parameters": {
+        "content": "# 2. Read and score (no AI)\n## Fixed text patterns and a NEWS2-style score. Never lowers the nurse's label. Never guesses a time.",
+        "height": 320,
+        "width": 640,
+        "color": 5
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1056,
+        -16
+      ],
+      "id": "d082425a-5042-4c00-8b98-eba68ce9be4d",
+      "name": "Sticky Note1"
+    },
+    {
+      "parameters": {
+        "content": "# 3. Skip duplicates\n## Already-logged endorsements are skipped. Nothing is made twice.",
+        "height": 320,
+        "width": 448,
+        "color": 5
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1744,
+        -16
+      ],
+      "id": "7e0a155b-bd02-4cbf-b2c8-dd14673eb5e5",
+      "name": "Sticky Note2"
+    },
+    {
+      "parameters": {
+        "content": "# 5. Log to Google Sheets\n## Handover Log, Needs Review, Task Tracker",
+        "height": 704,
+        "width": 704,
+        "color": 4
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2240,
+        -768
+      ],
+      "id": "feb9444c-1587-4c09-8705-3b29dea040bd",
+      "name": "Sticky Note3"
+    },
+    {
+      "parameters": {
+        "content": "# 6. Calendar reminders\n## Blue: medicine windows, Orange: doctor orders, Green: care checks.",
+        "height": 320,
+        "width": 704,
+        "color": 4
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2240,
+        -16
+      ],
+      "id": "73b6b9e9-5b1e-4f0f-a063-3f96bb79de5d",
+      "name": "Sticky Note4"
+    },
+    {
+      "parameters": {
+        "content": "# 7. One endorsement email per nurse",
+        "height": 320,
+        "width": 704,
+        "color": 4
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2240,
+        352
+      ],
+      "id": "8d56f02b-d88a-43e5-abf6-80dae7c3ba88",
+      "name": "Sticky Note5"
+    },
+    {
+      "parameters": {
+        "content": "# 8. Critical alerts\n## Only Critical alerts the head nurse, to avoid alarm fatigue. Everyone else is in the nurse's endorsement.",
+        "height": 496,
+        "width": 704,
+        "color": 3
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2240,
+        720
+      ],
+      "id": "c30f103c-56c3-4857-8388-132e00600a36",
+      "name": "Sticky Note6"
+    },
+    {
+      "parameters": {
+        "content": "# 4. Shift log and summary\n## One Run Log row every run. The head nurse gets a summary when there are new endorsements.",
+        "height": 1040,
+        "width": 448,
+        "color": 4
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1744,
+        352
+      ],
+      "id": "1135c288-d6ed-4bfa-a363-c3052b43f431",
+      "name": "Sticky Note7"
+    },
+    {
+      "parameters": {
+        "content": "# 9. If the data link fails\n## The team is emailed instead of the workflow failing silently.",
+        "height": 336,
+        "width": 416,
+        "color": 3
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        576,
+        352
+      ],
+      "id": "3196ef3d-d5e9-476a-a789-04f46f4ec69a",
+      "name": "Sticky Note8"
+    },
+    {
+      "parameters": {
+        "content": "## Blue = Check:\n### Receive and assess the endorsement, like reading the chart\n## Green = Hand over:\n### Record it and pass the care on to the next nurse\n## Red = Escalate:\n### When something is wrong, tell someone right away",
+        "height": 240,
+        "width": 528,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1104,
+        400
+      ],
+      "id": "62712ed0-55cd-41b8-a4af-95c595aabaf0",
+      "name": "Sticky Note9"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Healthcare Shift Handover & Checklist Dispatch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Healthcare Shift Handover & Checklist Dispatch": {
+      "main": [
+        [
+          {
+            "node": "Split Into Patients",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Team",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Into Patients": {
+      "main": [
+        [
+          {
+            "node": "Add Test Notes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Vitals": {
+      "main": [
+        [
+          {
+            "node": "Read Medicine Times and Orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Medicine Times and Orders": {
+      "main": [
+        [
+          {
+            "node": "Score Urgency",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score Urgency": {
+      "main": [
+        [
+          {
+            "node": "Read Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Log": {
+      "main": [
+        [
+          {
+            "node": "Keep New Only",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Make Run Log Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keep New Only": {
+      "main": [
+        [
+          {
+            "node": "Make Sheet Rows",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Make Task Rows",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Make Calendar Events",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Read Staff Directory",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Route by Urgency",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Make Sheet Rows": {
+      "main": [
+        [
+          {
+            "node": "Log Handover",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Needs Checking?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Make Task Rows": {
+      "main": [
+        [
+          {
+            "node": "Add Tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Make Calendar Events": {
+      "main": [
+        [
+          {
+            "node": "Create Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Staff Directory": {
+      "main": [
+        [
+          {
+            "node": "Build Nurse Checklists",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Nurse Checklists": {
+      "main": [
+        [
+          {
+            "node": "Send Checklist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Checking?": {
+      "main": [
+        [
+          {
+            "node": "Add to Needs Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Urgency": {
+      "main": [
+        [
+          {
+            "node": "Build Critical Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Not critical: covered in endorsement",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Critical Alert": {
+      "main": [
+        [
+          {
+            "node": "Critical Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Make Run Log Row": {
+      "main": [
+        [
+          {
+            "node": "Add to Run Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add to Run Log": {
+      "main": [
+        [
+          {
+            "node": "Build Shift Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Shift Summary": {
+      "main": [
+        [
+          {
+            "node": "Shift Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add Test Notes": {
+      "main": [
+        [
+          {
+            "node": "Read Vitals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timeSavedMode": "fixed",
+    "timezone": "Asia/Manila",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "nodeGroups": [],
+  "tags": []
+}

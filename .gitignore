@@ -1,0 +1,16 @@
+# Secrets and local settings
+.env
+.env.*
+*credentials*.json
+
+# Raw n8n exports (keep these private, only cleaned copies belong here)
+raw-exports/
+*.raw.json
+
+# System and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.log

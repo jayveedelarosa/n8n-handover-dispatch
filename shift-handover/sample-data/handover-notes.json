@@ -1,0 +1,132 @@
+{
+  "submissions": [
+    {
+      "handover_id": "HND-SAMPLE-001",
+      "timestamp": "2026-10-30T09:00:00Z",
+      "nurse": {
+        "outgoing_nurse": "Nurse Ari Bloom, RN",
+        "incoming_nurse": "Nurse Bea Frost, RN",
+        "ward": "Sample Ward 1"
+      },
+      "patient": {
+        "patient_id": "PT-10001",
+        "full_name": "Sample Patient One",
+        "room_number": "101",
+        "vitals": "BP: 122/78, HR: 76, SpO2: 98%, Temp: 36.8°C",
+        "urgency_level": "Low",
+        "medication_schedule": [
+          {
+            "medication": "Sample Medicine A 10mg Oral",
+            "time": "08:00 AM"
+          }
+        ],
+        "doctor_orders": "Check temperature every 4 hours.",
+        "shift_notes": "Slept well."
+      }
+    },
+    {
+      "handover_id": "HND-SAMPLE-002",
+      "timestamp": "2026-10-30T09:05:00Z",
+      "nurse": {
+        "outgoing_nurse": "Nurse Ari Bloom, RN",
+        "incoming_nurse": "Nurse Bea Frost, RN",
+        "ward": "Sample Ward 1"
+      },
+      "patient": {
+        "patient_id": "PT-10002",
+        "full_name": "Sample Patient Two",
+        "room_number": "102",
+        "vitals": "BP: 88/56, HR: 124, SpO2: 91%, Temp: 38.6°C",
+        "urgency_level": "Medium",
+        "medication_schedule": [
+          {
+            "medication": "Sample Fluid 500mL IV",
+            "time": "STAT"
+          },
+          {
+            "medication": "Sample Medicine B 1g IV",
+            "time": "10:00 PM"
+          }
+        ],
+        "doctor_orders": "Notify the doctor if systolic BP drops below 90. Blood test at 06:00 AM.",
+        "shift_notes": "Feels weak."
+      }
+    },
+    {
+      "handover_id": "HND-SAMPLE-003",
+      "timestamp": "2026-10-30T09:10:00Z",
+      "nurse": {
+        "outgoing_nurse": "Nurse Ari Bloom, RN",
+        "incoming_nurse": "Nurse Cam Reed, RN",
+        "ward": "Sample Ward 2"
+      },
+      "patient": {
+        "patient_id": "PT-10003",
+        "full_name": "Sample Patient Three",
+        "room_number": "201",
+        "vitals": "BP: 130/82, HR: 80, SpO2: 97%, Temp: 37.0°C",
+        "urgency_level": "Medium",
+        "medication_schedule": [
+          {
+            "medication": "Sample Medicine C 5mL Oral",
+            "time": "after lunch"
+          }
+        ],
+        "doctor_orders": "Physical therapy at 02:00 PM.",
+        "shift_notes": "Walking with help."
+      }
+    },
+    {
+      "handover_id": "HND-SAMPLE-004",
+      "timestamp": "2026-10-30T09:15:00Z",
+      "nurse": {
+        "outgoing_nurse": "Nurse Cam Reed, RN",
+        "incoming_nurse": "Nurse Dee Hale, RN",
+        "ward": "Sample Ward 2"
+      },
+      "patient": {
+        "patient_id": "PT-10004",
+        "full_name": "Sample Patient Four",
+        "room_number": "202",
+        "vitals": "BP: 126/80, HR: 82, SpO2: 98%, Temp: 36.9°C",
+        "urgency_level": "High",
+        "medication_schedule": [
+          {
+            "medication": "Sample Medicine D 50mg Oral",
+            "time": "09:00 AM and 09:00 PM"
+          },
+          {
+            "medication": "Sample Medicine E 500mg Oral",
+            "time": "PRN for pain"
+          }
+        ],
+        "doctor_orders": "Continue current plan.",
+        "shift_notes": "Resting."
+      }
+    },
+    {
+      "handover_id": "HND-SAMPLE-001",
+      "timestamp": "2026-10-30T09:00:00Z",
+      "nurse": {
+        "outgoing_nurse": "Nurse Ari Bloom, RN",
+        "incoming_nurse": "Nurse Bea Frost, RN",
+        "ward": "Sample Ward 1"
+      },
+      "patient": {
+        "patient_id": "PT-10001",
+        "full_name": "Sample Patient One",
+        "room_number": "101",
+        "vitals": "BP: 122/78, HR: 76, SpO2: 98%, Temp: 36.8°C",
+        "urgency_level": "Low",
+        "medication_schedule": [
+          {
+            "medication": "Sample Medicine A 10mg Oral",
+            "time": "08:00 AM"
+          }
+        ],
+        "doctor_orders": "Check temperature every 4 hours.",
+        "shift_notes": "Slept well."
+      }
+    }
+  ]
+}

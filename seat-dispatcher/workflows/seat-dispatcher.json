@@ -1,0 +1,1400 @@
+{
+  "name": "HomeRoom Seat Dispatcher (Track C)",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "7777525c-566d-4c7d-9f2c-86f9ed18d6d9",
+      "name": "Start",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        32,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://example.com/your-seat-events",
+        "options": {}
+      },
+      "id": "0af2f4fd-4861-41a6-ab65-554c001d2330",
+      "name": "Get Check-in Data",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        256,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Seats",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "384f96e7-622c-4f01-857c-308ee288bc98",
+      "name": "Read Seats",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        480,
+        272
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Log",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "a48c548c-af5e-4287-95d4-648ece9d528f",
+      "name": "Read Log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        688,
+        272
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Waitlist",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "7cfe7030-cf21-44d8-bfbe-7d41dc1b6a32",
+      "name": "Read Waitlist",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        912,
+        272
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// FRONT DESK BRAIN\n// Handles every event in time order, ONE AT A TIME (like a single queue line).\n// It keeps its own seat list in memory and updates it after every event,\n// so the next person always sees the latest seats. No seat is given twice.\n\n// ===== SETTINGS =====\nconst ZONES = ['Silent Study', 'Group Collaboration', 'Dedicated Desk Pods'];\nconst MAX_HOURS = 21; // HomeRoom whole day = 21 hours\n\n// HomeRoom rates (as of Dec 2, 2024): 1 hour = 89, 5 hours = 269, whole day = 500\n// We charge the cheapest mix of 1-hour and 5-hour blocks, never more than 500.\nfunction price(hours) {\n  let best = Infinity;\n  for (let fives = 0; fives <= Math.ceil(hours / 5); fives++) {\n    const rest = Math.max(0, hours - fives * 5);\n    best = Math.min(best, fives * 269 + rest * 89);\n  }\n  return Math.min(best, 500);\n}\n\n// ===== TIME HELPERS (Manila time = UTC + 8 hours) =====\nconst HOUR = 3600000, MIN = 60000, PH = 8 * HOUR;\nconst pad = n => String(n).padStart(2, '0');\nfunction toSheet(ms) { if (ms == null) return ''; const d = new Date(ms + PH); return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`; }\nfunction fromSheet(s) { const m = String(s || '').match(/(\\d{4})-(\\d{1,2})-(\\d{1,2})[ T](\\d{1,2}):(\\d{2})/); return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - PH : null; }\nfunction nice(ms) { if (ms == null) return 'unknown'; const d = new Date(ms + PH); let h = d.getUTCHours(); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return `${h}:${pad(d.getUTCMinutes())} ${ap}`; }\nconst peso = n => '₱' + Number(n).toLocaleString('en-US');\n\n// ===== LOAD EVERYTHING =====\nconst data = $('Get Check-in Data').first().json;\nconst batch = (data.processing_batch_metadata || {}).batch_id || 'BATCH';\nconst events = [...(data.raw_incoming_payloads || [])]\n  .sort((a, b) => (new Date(a.timestamp) - new Date(b.timestamp)) || (a.sequence - b.sequence));\n\nconst sheetSeats = $('Read Seats').all().map(i => i.json).filter(r => r.seat_id);\nconst logRows = $('Read Log').all().map(i => i.json).filter(r => r.batch_id);\nconst waitRows = $('Read Waitlist').all().map(i => i.json).filter(r => r.user_id);\n\n// First run: the Seats tab is empty, so we start from their seat list.\nconst firstRun = sheetSeats.length === 0;\nconst seats = {};\nif (firstRun) {\n  for (const s of data.seat_inventory_snapshot_state || []) {\n    seats[s.seat_id] = { seat_id: s.seat_id, zone: s.zone, status: s.status, occupant_id: s.occupant || '', occupant_name: '', occupant_email: '', start: null, end: s.expires ? new Date(s.expires).getTime() : null, updated: null };\n  }\n} else {\n  for (const r of sheetSeats) {\n    seats[r.seat_id] = { seat_id: r.seat_id, zone: r.zone, status: r.status, occupant_id: r.occupant_id || '', occupant_name: r.occupant_name || '', occupant_email: r.occupant_email || '', start: fromSheet(r.start_time), end: fromSheet(r.end_time), updated: fromSheet(r.updated_at) };\n  }\n}\nconst changed = new Set(firstRun ? Object.keys(seats) : []);\n\n// Events already in the Log are skipped, so running twice never doubles anything.\nconst done = new Set(logRows.filter(r => r.batch_id === batch).map(r => String(r.sequence)));\n\n// People still waiting, in the order they joined.\nconst waitlist = waitRows.filter(r => r.status === 'Waiting').map(r => ({ ...r, hours: Number(r.hours) }));\nconst waitChanged = {};\nconst logs = [], emails = [];\n\n// ===== SMALL HELPERS =====\nfunction addLog(ms, seq, event, user, seat, result, hours, amount, note) {\n  logs.push({ logged_at: toSheet(ms), batch_id: batch, sequence: seq, event, user: user || '', seat_id: seat || '', result, hours: hours || '', amount: amount || 0, note });\n}\nfunction card(color, title, name, address, rows, extra) {\n  const r = rows.map(([k, v]) => `<tr><td style=\"padding:6px 14px;color:#666\">${k}</td><td style=\"padding:6px 14px;font-weight:bold\">${v}</td></tr>`).join('');\n  return `<div style=\"font-family:Arial,sans-serif;max-width:520px;border:1px solid #ddd;border-radius:8px;overflow:hidden\">\n<div style=\"background:${color};color:#fff;padding:14px 18px;font-size:18px;font-weight:bold\">${title}</div>\n<div style=\"padding:8px 18px;background:#f4f4f4;font-size:12px;color:#555\">Demo copy for: ${name} &lt;${address}&gt;</div>\n<p style=\"padding:0 18px;font-size:14px\">Hi ${name},</p>\n<table style=\"margin:4px 4px 10px;font-size:14px\">${r}</table>${extra || ''}\n<div style=\"padding:12px 18px;font-size:12px;color:#888;border-top:1px solid #eee\">HomeRoom Co-Working and Study Lounge, 1521 Dapitan St, Sampaloc, Manila</div></div>`;\n}\nfunction sendEmail(name, address, subject, color, title, rows, extra) {\n  if (!address) return; // people from before today's data have no email on file\n  emails.push({ to: address, subject, html: card(color, title, name, address, rows, extra) });\n}\nfunction freeSeat(zone) {\n  return Object.values(seats).filter(s => s.zone === zone && s.status === 'Available').sort((a, b) => a.seat_id.localeCompare(b.seat_id))[0];\n}\nfunction seatPerson(seat, p, ms, seq, fromWaitlist) {\n  Object.assign(seat, { status: 'Occupied', occupant_id: p.user_id, occupant_name: p.name, occupant_email: p.email, start: ms, end: ms + p.hours * HOUR, updated: ms });\n  changed.add(seat.seat_id);\n  const amount = price(p.hours);\n  addLog(ms, seq, fromWaitlist ? 'Seated from waitlist' : 'Check-in', p.name, seat.seat_id, 'Seated', p.hours, amount, `${seat.zone}, pass ends ${nice(seat.end)}`);\n  sendEmail(p.name, p.email,\n    fromWaitlist ? `Good news! Seat ${seat.seat_id} is ready for you` : `Seat ${seat.seat_id} is yours until ${nice(seat.end)}`,\n    '#2e7d32', fromWaitlist ? 'A seat just opened up for you!' : 'Check-in confirmed',\n    [['Seat', seat.seat_id], ['Zone', seat.zone], ['Start', nice(ms)], ['Ends', nice(seat.end)], ['Pass', `${p.hours} hour(s)`], ['Amount', peso(amount)]],\n    `<p style=\"padding:0 18px;font-size:14px\">We'll email you 15 minutes before your time ends, so you can extend with one click. No need to go to the desk.</p>`);\n}\nfunction serveWaitlist(zone, ms, seq) {\n  const idx = waitlist.findIndex(w => w.zone === zone);\n  if (idx === -1) return;\n  const seat = freeSeat(zone);\n  if (!seat) return;\n  const w = waitlist.splice(idx, 1)[0];\n  seatPerson(seat, w, ms, seq, true);\n  waitChanged[w.user_id] = { ...w, status: 'Seated', seat_id: seat.seat_id, updated_at: toSheet(ms) };\n}\n\n// ===== THE QUEUE LINE: handle each event in order =====\nfor (const ev of events) {\n  const seq = String(ev.sequence);\n  if (done.has(seq)) continue;\n  const ms = new Date(ev.timestamp).getTime();\n\n  if (ev.event_type === 'digital_checkin') {\n    const p = { user_id: ev.user_id, name: ev.full_name, email: ev.email, zone: ev.requested_zone, hours: Number(ev.pass_duration_hours) };\n    // 1. Check the pass and the zone\n    if (!Number.isInteger(p.hours) || p.hours < 1 || p.hours > MAX_HOURS || !ZONES.includes(p.zone)) {\n      const why = !ZONES.includes(p.zone) ? `Unknown zone \"${p.zone}\"` : `Invalid pass length (${ev.pass_duration_hours} hours)`;\n      addLog(ms, seq, 'Check-in', p.name, '', 'Rejected', '', 0, why);\n      sendEmail(p.name, p.email, 'We could not process your check-in', '#c62828', 'Check-in not processed',\n        [['Reason', why], ['What to do', 'Pick a 1 to 21 hour pass in Silent Study, Group Collaboration or Dedicated Desk Pods']]);\n      continue;\n    }\n    // 2. Give a free seat, or put them on the waitlist\n    const seat = freeSeat(p.zone);\n    if (seat) {\n      seatPerson(seat, p, ms, seq, false);\n    } else {\n      const w = { ...p, joined_at: toSheet(ms), status: 'Waiting', seat_id: '', updated_at: toSheet(ms) };\n      waitlist.push(w);\n      waitChanged[p.user_id] = w;\n      const place = waitlist.filter(x => x.zone === p.zone).length;\n      const others = ZONES.filter(z => z !== p.zone && freeSeat(z)).join(', ') || 'None right now';\n      addLog(ms, seq, 'Check-in', p.name, '', 'Waitlisted', p.hours, 0, `${p.zone} is full, #${place} in line`);\n      sendEmail(p.name, p.email, `${p.zone} is full, you are #${place} in line`, '#ef6c00', \"You're on the waitlist\",\n        [['Zone', p.zone], ['Your place in line', `#${place}`], ['Pass', `${p.hours} hour(s)`], ['Other zones with free seats', others]],\n        `<p style=\"padding:0 18px;font-size:14px\">No need to wait at the desk. We'll email you the moment a seat opens up. You only pay once you're seated.</p>`);\n    }\n\n  } else if (ev.event_type === 'pass_extension') {\n    const seat = seats[ev.seat_id];\n    const add = Number(ev.additional_hours);\n    const who = seat ? (seat.occupant_name || seat.occupant_id) : ev.session_id;\n    if (!seat || seat.status === 'Available' || !(add > 0)) {\n      addLog(ms, seq, 'Extension', who, ev.seat_id, 'Rejected', add || '', 0, !seat ? 'Unknown seat' : (seat.status === 'Available' ? 'Nobody is in this seat' : 'Invalid hours'));\n      continue;\n    }\n    const before = seat.status;\n    seat.end = (seat.end || ms) + add * HOUR;\n    seat.status = 'Occupied'; // an Expiring seat goes back to Occupied\n    seat.updated = ms;\n    changed.add(seat.seat_id);\n    const amount = price(add);\n    addLog(ms, seq, 'Extension', who, seat.seat_id, 'Extended', add, amount, `${before} > Occupied, now ends ${nice(seat.end)}${seat.occupant_email ? '' : ' (no email on file)'}`);\n    sendEmail(seat.occupant_name, seat.occupant_email, `Extended! Seat ${seat.seat_id} is yours until ${nice(seat.end)}`, '#1565c0', 'Extension confirmed',\n      [['Seat', seat.seat_id], ['Added', `${add} hour(s)`], ['New end time', nice(seat.end)], ['Amount', peso(amount)]]);\n\n  } else if (ev.event_type === 'manual_checkout') {\n    const seat = seats[ev.seat_id];\n    if (!seat || seat.status === 'Available') {\n      addLog(ms, seq, 'Checkout', ev.session_id, ev.seat_id, 'Rejected', '', 0, !seat ? 'Unknown seat' : 'Seat is already free');\n      continue;\n    }\n    const who = seat.occupant_name || seat.occupant_id;\n    const used = seat.start != null ? Math.max(0, Math.round((ms - seat.start) / MIN)) : null;\n    const usedText = used == null ? 'unknown' : (used >= 60 ? `${Math.floor(used / 60)} hr ${used % 60} min` : `${used} min`);\n    addLog(ms, seq, 'Checkout', who, seat.seat_id, 'Checked out', '', 0, `Used ${usedText}${seat.occupant_email ? '' : ' (no email on file)'}`);\n    sendEmail(seat.occupant_name, seat.occupant_email, 'Thanks for studying at HomeRoom! Your receipt', '#6a1b9a', 'Checkout receipt',\n      [['Seat', seat.seat_id], ['Zone', seat.zone], ['Time in', nice(seat.start)], ['Time out', nice(ms)], ['Time used', usedText], ['Payment', 'Paid at check-in']]);\n    Object.assign(seat, { status: 'Available', occupant_id: '', occupant_name: '', occupant_email: '', start: null, end: null, updated: ms });\n    changed.add(seat.seat_id);\n    serveWaitlist(seat.zone, ms, seq); // next person in line gets the seat right away\n\n  } else {\n    addLog(ms, seq, ev.event_type || 'Unknown', '', ev.seat_id || '', 'Rejected', '', 0, 'Unknown event type');\n  }\n}\n\n// ===== OUTPUT: 4 piles for the next blocks =====\nconst seatRows = [...changed].sort().map(id => {\n  const s = seats[id];\n  return { seat_id: s.seat_id, zone: s.zone, status: s.status, occupant_id: s.occupant_id, occupant_name: s.occupant_name, occupant_email: s.occupant_email, start_time: toSheet(s.start), end_time: toSheet(s.end), warn_time: s.end != null ? toSheet(s.end - 15 * MIN) : '', updated_at: toSheet(s.updated) };\n});\nconst waitOut = Object.values(waitChanged).map(w => ({ user_id: w.user_id, name: w.name, email: w.email, zone: w.zone, hours: w.hours, joined_at: w.joined_at, status: w.status, seat_id: w.seat_id || '', updated_at: w.updated_at }));\nreturn [{ json: { seats: seatRows, logs, waitlist: waitOut, emails } }];\n"
+      },
+      "id": "ded8926a-51b2-48fd-b324-9738fe9dbbc8",
+      "name": "Front Desk Brain",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1168,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Takes the 'seats' pile from the Front Desk Brain\nreturn ($input.first().json.seats || []).map(j => ({ json: j }));"
+      },
+      "id": "336a91c0-8c8b-4648-a616-e1dce7798fcd",
+      "name": "Seat Changes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Takes the 'logs' pile from the Front Desk Brain\nreturn ($input.first().json.logs || []).map(j => ({ json: j }));"
+      },
+      "id": "aa91d1b3-a902-43cb-b2fd-7ab50546d900",
+      "name": "Log Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        208
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Takes the 'waitlist' pile from the Front Desk Brain\nreturn ($input.first().json.waitlist || []).map(j => ({ json: j }));"
+      },
+      "id": "6bf7a3df-45de-47bd-8a62-4b7a33c60e4c",
+      "name": "Waitlist Changes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        384
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Takes the 'emails' pile from the Front Desk Brain\nreturn ($input.first().json.emails || []).map(j => ({ json: j }));"
+      },
+      "id": "eeb06250-99de-4c69-a9d1-cb51f3f8213e",
+      "name": "Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Seats",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "seat_id"
+          ],
+          "schema": [
+            {
+              "id": "seat_id",
+              "displayName": "seat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "zone",
+              "displayName": "zone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "occupant_id",
+              "displayName": "occupant_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "occupant_name",
+              "displayName": "occupant_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "occupant_email",
+              "displayName": "occupant_email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "start_time",
+              "displayName": "start_time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "end_time",
+              "displayName": "end_time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "warn_time",
+              "displayName": "warn_time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "c8284b8e-6270-4b4d-a288-9a5a22f25274",
+      "name": "Update Seats",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1680,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Log",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "logged_at",
+              "displayName": "logged_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "batch_id",
+              "displayName": "batch_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sequence",
+              "displayName": "sequence",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "event",
+              "displayName": "event",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "user",
+              "displayName": "user",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "seat_id",
+              "displayName": "seat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "result",
+              "displayName": "result",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "hours",
+              "displayName": "hours",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "amount",
+              "displayName": "amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "note",
+              "displayName": "note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "81f971c2-7d10-45ce-8e13-97022e6d7d5b",
+      "name": "Add to Log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1680,
+        208
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Waitlist",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "user_id"
+          ],
+          "schema": [
+            {
+              "id": "user_id",
+              "displayName": "user_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "email",
+              "displayName": "email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "zone",
+              "displayName": "zone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "hours",
+              "displayName": "hours",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "joined_at",
+              "displayName": "joined_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "seat_id",
+              "displayName": "seat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "e61743bf-319e-49f7-8719-cc790f26c751",
+      "name": "Update Waitlist",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1680,
+        384
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "your-inbox@example.com",
+        "subject": "={{ $json.subject }}",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false,
+          "senderName": "HomeRoom Front Desk"
+        }
+      },
+      "id": "6a18d2ed-5d30-4968-a506-90d4941ebaf8",
+      "name": "Send Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1680,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1. Get the data\nGrabs the 15 check-ins, extensions and checkouts, then reads the Seats, Log and Waitlist tabs so we always start from the latest info.",
+        "height": 360,
+        "width": 1060,
+        "color": 5
+      },
+      "id": "f0019fc7-f5ba-4eb8-b685-3a4f91667e6b",
+      "name": "Note Get Data",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -32,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Front Desk Brain\nOne queue line: handles events one by one in time order. Gives seats, keeps the waitlist, extends, checks out. No seat given twice. Skips events already in the Log.",
+        "height": 360,
+        "color": 4
+      },
+      "id": "9d0a32a2-a3b3-4796-8d8f-93b363ecb9c9",
+      "name": "Note Brain",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1088,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Save and notify\nSplits the results into 4 piles: seat changes, log rows (billing), waitlist changes, emails. Then writes them to the Sheet and sends emails via Gmail.",
+        "height": 800,
+        "width": 520,
+        "color": 6
+      },
+      "id": "cab70cdd-d61a-4771-99ad-5c655ed38451",
+      "name": "Note Save",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1360,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Seats",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "f52046ec-4110-472f-bdc2-a4944b54c693",
+      "name": "Clock Read Seats",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        288,
+        1120
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Waitlist",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "068daa0c-67ce-4ea2-b411-175fe97c941b",
+      "name": "Clock Read Waitlist",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        512,
+        1120
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// CHECK THE CLOCK\n// Walks the floor: looks at every taken seat and compares its end time with \"now\".\n//   15 minutes or less left  -> seat becomes Expiring + warning email with an Extend link\n//   time is up               -> seat becomes Available + receipt email,\n//                               then the next person on that zone's waitlist gets the seat\n\n// ===== DEMO SETTINGS =====\nconst MINUTES_TO_JUMP = 0;      // demo time machine: try 100, then 125\nconst USE_REAL_CLOCK = false;   // true = use the real time (real-life mode)\nconst DEMO_START = '2026-11-08T13:33:00Z'; // last event in their data (9:33 PM Manila)\nconst EXTEND_LINK = 'https://example.com/your-extend-link'; // simulated button\n\n// ===== TIME HELPERS (Manila time = UTC + 8 hours) =====\nconst HOUR = 3600000, MIN = 60000, PH = 8 * HOUR;\nconst pad = n => String(n).padStart(2, '0');\nfunction toSheet(ms) { if (ms == null) return ''; const d = new Date(ms + PH); return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`; }\nfunction fromSheet(s) { const m = String(s || '').match(/(\\d{4})-(\\d{1,2})-(\\d{1,2})[ T](\\d{1,2}):(\\d{2})/); return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - PH : null; }\nfunction nice(ms) { if (ms == null) return 'unknown'; const d = new Date(ms + PH); let h = d.getUTCHours(); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return `${h}:${pad(d.getUTCMinutes())} ${ap}`; }\nconst peso = n => '₱' + Number(n).toLocaleString('en-US');\nfunction price(hours) { let best = Infinity; for (let f = 0; f <= Math.ceil(hours / 5); f++) best = Math.min(best, f * 269 + Math.max(0, hours - f * 5) * 89); return Math.min(best, 500); }\n\nconst now = USE_REAL_CLOCK ? Date.now() : Date.parse(DEMO_START) + MINUTES_TO_JUMP * MIN;\n\n// ===== LOAD =====\nconst seats = $('Clock Read Seats').all().map(i => i.json).filter(r => r.seat_id).map(r => ({\n  ...r, start: fromSheet(r.start_time), end: fromSheet(r.end_time) }));\nconst waitlist = $('Clock Read Waitlist').all().map(i => i.json).filter(r => r.user_id && r.status === 'Waiting')\n  .map(r => ({ ...r, hours: Number(r.hours) }));\nconst changed = new Set(), waitChanged = {}, logs = [], emails = [];\n\nfunction addLog(event, user, seat, result, hours, amount, note) {\n  logs.push({ logged_at: toSheet(now), batch_id: 'CLOCK CHECK', sequence: 'clock', event, user: user || '', seat_id: seat || '', result, hours: hours || '', amount: amount || 0, note });\n}\nfunction card(color, title, name, address, rows, extra) {\n  const r = rows.map(([k, v]) => `<tr><td style=\"padding:6px 14px;color:#666\">${k}</td><td style=\"padding:6px 14px;font-weight:bold\">${v}</td></tr>`).join('');\n  return `<div style=\"font-family:Arial,sans-serif;max-width:520px;border:1px solid #ddd;border-radius:8px;overflow:hidden\">\n<div style=\"background:${color};color:#fff;padding:14px 18px;font-size:18px;font-weight:bold\">${title}</div>\n<div style=\"padding:8px 18px;background:#f4f4f4;font-size:12px;color:#555\">Demo copy for: ${name} &lt;${address}&gt;</div>\n<p style=\"padding:0 18px;font-size:14px\">Hi ${name},</p>\n<table style=\"margin:4px 4px 10px;font-size:14px\">${r}</table>${extra || ''}\n<div style=\"padding:12px 18px;font-size:12px;color:#888;border-top:1px solid #eee\">HomeRoom Co-Working and Study Lounge, 1521 Dapitan St, Sampaloc, Manila</div></div>`;\n}\nfunction sendEmail(name, address, subject, color, title, rows, extra) {\n  if (!address) return;\n  emails.push({ to: address, subject, html: card(color, title, name, address, rows, extra) });\n}\n\n// Earliest end time first, so the first seat to free up goes to the first person waiting\nconst taken = seats.filter(s => (s.status === 'Occupied' || s.status === 'Expiring') && s.end != null).sort((a, b) => a.end - b.end);\n\nfor (const s of taken) {\n  const who = s.occupant_name || s.occupant_id;\n  if (now >= s.end) {\n    // ===== TIME IS UP =====\n    const used = s.start != null ? Math.round((s.end - s.start) / MIN) : null;\n    const usedText = used == null ? 'unknown' : `${Math.floor(used / 60)} hr ${used % 60} min`;\n    addLog('Timeout', who, s.seat_id, 'Timed out', '', 0, `Pass ended ${nice(s.end)}, seat freed${s.occupant_email ? '' : ' (no email on file)'}`);\n    sendEmail(s.occupant_name, s.occupant_email, \"Time's up! Thanks for studying at HomeRoom\", '#6a1b9a', \"Time's up receipt\",\n      [['Seat', s.seat_id], ['Zone', s.zone], ['Time in', nice(s.start)], ['Time out', nice(s.end)], ['Time used', usedText], ['Payment', 'Paid at check-in']],\n      `<p style=\"padding:0 18px;font-size:14px\">Your seat has been released for the next student. See you again!</p>`);\n    Object.assign(s, { status: 'Available', occupant_id: '', occupant_name: '', occupant_email: '', start: null, end: null });\n    changed.add(s);\n    // Next person in line for this zone gets the seat\n    const idx = waitlist.findIndex(w => w.zone === s.zone);\n    if (idx !== -1) {\n      const w = waitlist.splice(idx, 1)[0];\n      const end = now + w.hours * HOUR, amount = price(w.hours);\n      Object.assign(s, { status: 'Occupied', occupant_id: w.user_id, occupant_name: w.name, occupant_email: w.email, start: now, end });\n      waitChanged[w.user_id] = { ...w, status: 'Seated', seat_id: s.seat_id, updated_at: toSheet(now) };\n      addLog('Seated from waitlist', w.name, s.seat_id, 'Seated', w.hours, amount, `Waited since ${w.joined_at}, pass ends ${nice(end)}`);\n      sendEmail(w.name, w.email, `Good news! Seat ${s.seat_id} is ready for you`, '#2e7d32', 'A seat just opened up for you!',\n        [['Seat', s.seat_id], ['Zone', s.zone], ['Start', nice(now)], ['Ends', nice(end)], ['Pass', `${w.hours} hour(s)`], ['Amount', peso(amount)]],\n        `<p style=\"padding:0 18px;font-size:14px\">Head straight to your seat. No need to stop at the desk.</p>`);\n    }\n  } else if (s.end - now <= 15 * MIN && s.status === 'Occupied') {\n    // ===== 15 MINUTES OR LESS LEFT =====\n    s.status = 'Expiring';\n    changed.add(s);\n    const left = Math.ceil((s.end - now) / MIN);\n    addLog('Warning', who, s.seat_id, 'Warned', '', 0, `${left} min left, ends ${nice(s.end)}${s.occupant_email ? '' : ' (no email on file)'}`);\n    const link = `${EXTEND_LINK}?seat=${encodeURIComponent(s.seat_id)}&hours=1`;\n    sendEmail(s.occupant_name, s.occupant_email, `${left} minutes left on seat ${s.seat_id}`, '#f9a825', 'Your time is almost up',\n      [['Seat', s.seat_id], ['Ends at', nice(s.end)], ['Time left', `${left} minutes`]],\n      `<div style=\"padding:4px 18px 14px\"><a href=\"${link}\" style=\"display:inline-block;background:#2e7d32;color:#fff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Extend +1 hour (₱89)</a>\n<p style=\"font-size:13px;color:#555\">One click, no need to talk to the desk. If you don't extend, your seat is released at ${nice(s.end)}.</p></div>`);\n  }\n}\n\nconst SEAT_COLS = ['seat_id', 'zone', 'status', 'occupant_id', 'occupant_name', 'occupant_email'];\nconst seatRows = [...changed].map(s => {\n  const row = {}; for (const c of SEAT_COLS) row[c] = s[c] || '';\n  return { ...row, start_time: toSheet(s.start), end_time: toSheet(s.end), warn_time: s.end != null ? toSheet(s.end - 15 * MIN) : '', updated_at: toSheet(now) };\n});\nconst waitOut = Object.values(waitChanged).map(w => ({ user_id: w.user_id, name: w.name, email: w.email, zone: w.zone, hours: w.hours, joined_at: w.joined_at, status: w.status, seat_id: w.seat_id, updated_at: w.updated_at }));\nif (logs.length === 0) addLog('Check', '', '', 'Nothing due', '', 0, `Checked at ${nice(now)}, no seats ending in the next 15 minutes`);\nreturn [{ json: { checked_at: nice(now), seats: seatRows, logs, waitlist: waitOut, emails } }];\n"
+      },
+      "id": "7c8c1e3d-751b-498a-a958-0c2ba62987fb",
+      "name": "Check the Clock",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        768,
+        1120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Takes the 'seats' pile from Check the Clock\nreturn ($input.first().json.seats || []).map(j => ({ json: j }));"
+      },
+      "id": "60195a8c-875c-49a8-b02d-1a6b340392c8",
+      "name": "Clock Seat Changes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Takes the 'logs' pile from Check the Clock\nreturn ($input.first().json.logs || []).map(j => ({ json: j }));"
+      },
+      "id": "26294bae-2945-4404-801d-e3ec34766ed4",
+      "name": "Clock Log Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        1040
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Takes the 'waitlist' pile from Check the Clock\nreturn ($input.first().json.waitlist || []).map(j => ({ json: j }));"
+      },
+      "id": "763cd608-7b45-4f98-be62-fa6905c51c81",
+      "name": "Clock Waitlist Changes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        1216
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Takes the 'emails' pile from Check the Clock\nreturn ($input.first().json.emails || []).map(j => ({ json: j }));"
+      },
+      "id": "39b33155-04dc-4175-9ab8-997d8d9e7aa6",
+      "name": "Clock Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        1392
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Seats",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "seat_id"
+          ],
+          "schema": [
+            {
+              "id": "seat_id",
+              "displayName": "seat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "zone",
+              "displayName": "zone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "occupant_id",
+              "displayName": "occupant_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "occupant_name",
+              "displayName": "occupant_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "occupant_email",
+              "displayName": "occupant_email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "start_time",
+              "displayName": "start_time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "end_time",
+              "displayName": "end_time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "warn_time",
+              "displayName": "warn_time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "f3fa5f40-a898-4a94-abc3-428352fc3126",
+      "name": "Clock Update Seats",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1280,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Log",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "logged_at",
+              "displayName": "logged_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "batch_id",
+              "displayName": "batch_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sequence",
+              "displayName": "sequence",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "event",
+              "displayName": "event",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "user",
+              "displayName": "user",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "seat_id",
+              "displayName": "seat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "result",
+              "displayName": "result",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "hours",
+              "displayName": "hours",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "amount",
+              "displayName": "amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "note",
+              "displayName": "note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "c2e32c45-a001-415d-afe7-14918dd4dd85",
+      "name": "Clock Add to Log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1280,
+        1040
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Waitlist",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "user_id"
+          ],
+          "schema": [
+            {
+              "id": "user_id",
+              "displayName": "user_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "email",
+              "displayName": "email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "zone",
+              "displayName": "zone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "hours",
+              "displayName": "hours",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "joined_at",
+              "displayName": "joined_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "seat_id",
+              "displayName": "seat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "b9a1ba4f-c696-4225-bb6f-140f883c4fe2",
+      "name": "Clock Update Waitlist",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1280,
+        1216
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "your-inbox@example.com",
+        "subject": "={{ $json.subject }}",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false,
+          "senderName": "HomeRoom Front Desk"
+        }
+      },
+      "id": "13054896-d34d-4264-9cf9-ed01bef57bc9",
+      "name": "Clock Send Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1280,
+        1392
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 4. Clock Checker\nRuns every 5 minutes (or click Run Clock Now). 15 min left: seat turns Expiring + warning email with Extend link. Time up: seat freed + receipt, and the next person on the waitlist gets it.\n\n**Demo time machine:** open Check the Clock, change MINUTES_TO_JUMP (100, then 125).",
+        "height": 364,
+        "width": 960,
+        "color": 3
+      },
+      "id": "765ef9c3-70ca-44b1-8715-0f14aac11f72",
+      "name": "Note Clock",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -32,
+        944
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 5. Save and notify\nSame as Robot 1: seats, log, waitlist, emails.",
+        "height": 796,
+        "width": 500,
+        "color": 6
+      },
+      "id": "97cc11d1-021b-493d-be8f-8cb22ef52b51",
+      "name": "Note Clock Save",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        960,
+        752
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes"
+            }
+          ]
+        }
+      },
+      "id": "c3a0ea6f-57d2-4d47-843f-448eb0fee528",
+      "name": "Run Clock Now (every 5 min)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        32,
+        1120
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Get Check-in Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Check-in Data": {
+      "main": [
+        [
+          {
+            "node": "Read Seats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Seats": {
+      "main": [
+        [
+          {
+            "node": "Read Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Log": {
+      "main": [
+        [
+          {
+            "node": "Read Waitlist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Waitlist": {
+      "main": [
+        [
+          {
+            "node": "Front Desk Brain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Front Desk Brain": {
+      "main": [
+        [
+          {
+            "node": "Seat Changes",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Rows",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Waitlist Changes",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Seat Changes": {
+      "main": [
+        [
+          {
+            "node": "Update Seats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Rows": {
+      "main": [
+        [
+          {
+            "node": "Add to Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Waitlist Changes": {
+      "main": [
+        [
+          {
+            "node": "Update Waitlist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Emails": {
+      "main": [
+        [
+          {
+            "node": "Send Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clock Read Seats": {
+      "main": [
+        [
+          {
+            "node": "Clock Read Waitlist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clock Read Waitlist": {
+      "main": [
+        [
+          {
+            "node": "Check the Clock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check the Clock": {
+      "main": [
+        [
+          {
+            "node": "Clock Seat Changes",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Clock Log Rows",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Clock Waitlist Changes",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Clock Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clock Seat Changes": {
+      "main": [
+        [
+          {
+            "node": "Clock Update Seats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clock Log Rows": {
+      "main": [
+        [
+          {
+            "node": "Clock Add to Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clock Waitlist Changes": {
+      "main": [
+        [
+          {
+            "node": "Clock Update Waitlist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clock Emails": {
+      "main": [
+        [
+          {
+            "node": "Clock Send Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Clock Now (every 5 min)": {
+      "main": [
+        [
+          {
+            "node": "Clock Read Seats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "nodeGroups": [],
+  "tags": []
+}

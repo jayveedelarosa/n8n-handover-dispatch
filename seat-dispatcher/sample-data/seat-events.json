@@ -1,0 +1,129 @@
+{
+  "processing_batch_metadata": {
+    "batch_id": "SAMPLE-BATCH-001"
+  },
+  "seat_inventory_snapshot_state": [
+    {
+      "seat_id": "SS-01",
+      "zone": "Silent Study",
+      "status": "Available",
+      "occupant": null,
+      "expires": null
+    },
+    {
+      "seat_id": "SS-02",
+      "zone": "Silent Study",
+      "status": "Occupied",
+      "occupant": "USR-101",
+      "expires": "2026-11-08T15:45:00Z"
+    },
+    {
+      "seat_id": "GC-01",
+      "zone": "Group Collaboration",
+      "status": "Available",
+      "occupant": null,
+      "expires": null
+    },
+    {
+      "seat_id": "DP-01",
+      "zone": "Dedicated Desk Pods",
+      "status": "Expiring",
+      "occupant": "USR-102",
+      "expires": "2026-11-08T13:50:00Z"
+    }
+  ],
+  "raw_incoming_payloads": [
+    {
+      "sequence": 1,
+      "timestamp": "2026-11-08T13:00:00Z",
+      "event_type": "digital_checkin",
+      "user_id": "USR-201",
+      "full_name": "Pat Lane",
+      "email": "pat.lane@example.com",
+      "requested_zone": "Silent Study",
+      "pass_duration_hours": 3
+    },
+    {
+      "sequence": 2,
+      "timestamp": "2026-11-08T13:04:00Z",
+      "event_type": "digital_checkin",
+      "user_id": "USR-202",
+      "full_name": "Robin Vale",
+      "email": "robin.vale@example.com",
+      "requested_zone": "Group Collaboration",
+      "pass_duration_hours": 2
+    },
+    {
+      "sequence": 5,
+      "timestamp": "2026-11-08T13:16:00Z",
+      "event_type": "manual_checkout",
+      "session_id": "SES-202",
+      "seat_id": "GC-01"
+    },
+    {
+      "sequence": 3,
+      "timestamp": "2026-11-08T13:08:00Z",
+      "event_type": "pass_extension",
+      "session_id": "SES-102",
+      "seat_id": "DP-01",
+      "additional_hours": 2
+    },
+    {
+      "sequence": 4,
+      "timestamp": "2026-11-08T13:12:00Z",
+      "event_type": "digital_checkin",
+      "user_id": "USR-203",
+      "full_name": "Kit Marlow",
+      "email": "kit.marlow@example.com",
+      "requested_zone": "Group Collaboration",
+      "pass_duration_hours": 2
+    },
+    {
+      "sequence": 6,
+      "timestamp": "2026-11-08T13:20:00Z",
+      "event_type": "digital_checkin",
+      "user_id": "USR-204",
+      "full_name": "Sky Arden",
+      "email": "sky.arden@example.com",
+      "requested_zone": "Silent Study",
+      "pass_duration_hours": 4
+    },
+    {
+      "sequence": 7,
+      "timestamp": "2026-11-08T13:24:00Z",
+      "event_type": "digital_checkin",
+      "user_id": "USR-205",
+      "full_name": "Jules Penn",
+      "email": "jules.penn@example.com",
+      "requested_zone": "Rooftop",
+      "pass_duration_hours": 2
+    },
+    {
+      "sequence": 8,
+      "timestamp": "2026-11-08T13:27:00Z",
+      "event_type": "digital_checkin",
+      "user_id": "USR-206",
+      "full_name": "Drew Fenn",
+      "email": "drew.fenn@example.com",
+      "requested_zone": "Group Collaboration",
+      "pass_duration_hours": 1
+    },
+    {
+      "sequence": 9,
+      "timestamp": "2026-11-08T13:30:00Z",
+      "event_type": "manual_checkout",
+      "session_id": "SES-101",
+      "seat_id": "SS-02"
+    },
+    {
+      "sequence": 10,
+      "timestamp": "2026-11-08T13:33:00Z",
+      "event_type": "digital_checkin",
+      "user_id": "USR-207",
+      "full_name": "Blair Hart",
+      "email": "blair.hart@example.com",
+      "requested_zone": "Group Collaboration",
+      "pass_duration_hours": 30
+    }
+  ]
+}
